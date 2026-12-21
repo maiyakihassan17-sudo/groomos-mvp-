@@ -1,0 +1,6 @@
+{
+  "name": "GroomOS",
+  "description": "Unified African personal care platform connecting AI face-shape style scanning, live Abuja salon wait-time discovery, Monnify split-settlement booking, curated grooming retail, and offline-first Salon OS.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
