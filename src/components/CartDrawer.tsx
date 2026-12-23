@@ -1,7 +1,9 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
+  AlertCircle,
   Check,
   Copy,
+  Loader2,
   Minus,
   Plus,
   ShoppingBag,
@@ -10,6 +12,9 @@ import {
 } from 'lucide-react';
 import { CartItem, ProductItem } from '../types/groomos';
 import { formatNaira } from '../utils/groomLogic';
+import { sanitizeConsumerMessage } from '../utils/formatters';
+import { apiFetch, createIdempotencyKey } from '../utils/apiClient';
+import { trackEvent } from '../utils/telemetry';
 
 interface CartDrawerProps {
   isOpen: boolean;
@@ -24,6 +29,14 @@ interface CartDrawerProps {
 
 const RETAIL_VIRTUAL_ACCOUNT = '8094551204';
 
+interface OrderReceipt {
+  orderRef: string;
+  subtotalNgn: number;
+  deliveryNgn: number;
+  totalNgn: number;
+  address: string;
+}
+
 export const CartDrawer: React.FC<CartDrawerProps> = ({
   isOpen,
   onClose,
@@ -34,13 +47,14 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
   onClearCart,
   onNotify,
 }) => {
-  const [orderDone, setOrderDone] = useState<{
-    orderRef: string;
-    totalNgn: number;
-    address: string;
-  } | null>(null);
+  const [orderDone, setOrderDone] = useState<OrderReceipt | null>(null);
   const [deliveryAddress, setDeliveryAddress] = useState('Wuse II, Abuja');
   const [copied, setCopied] = useState(false);
+  const [isCheckingOut, setIsCheckingOut] = useState(false);
+  const [checkoutError, setCheckoutError] = useState('');
+
+  const submittingRef = useRef(false);
+  const idemKeyRef = useRef('');
 
   if (!isOpen) return null;
 
@@ -63,23 +77,71 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
     try {
       await navigator.clipboard.writeText(RETAIL_VIRTUAL_ACCOUNT);
     } catch {
-      // Ignore clipboard permissions
+      // Clipboard may be blocked in sandboxed preview
     }
     setCopied(true);
     onNotify(`Copied Monnify account ${RETAIL_VIRTUAL_ACCOUNT}`, 'obsidian');
     setTimeout(() => setCopied(false), 2000);
   };
 
-  const handleCheckout = () => {
-    if (lineItems.length === 0) return;
-    const ref = `ORD-${Math.floor(1000 + Math.random() * 9000)}`;
-    setOrderDone({
-      orderRef: ref,
-      totalNgn,
-      address: deliveryAddress.trim() || 'Abuja Same-Day Dispatch',
-    });
-    onClearCart();
-    onNotify(`Order ${ref} confirmed · Same-day Abuja dispatch queued`, 'emerald');
+  const handleCheckout = async () => {
+    if (lineItems.length === 0 || submittingRef.current) return;
+
+    submittingRef.current = true;
+    setIsCheckingOut(true);
+    setCheckoutError('');
+
+    if (!idemKeyRef.current) {
+      idemKeyRef.current = createIdempotencyKey('ord');
+    }
+
+    try {
+      const res = await apiFetch(
+        '/api/checkout',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            items: cart.map((item) => ({
+              productId: item.productId,
+              quantity: item.quantity,
+            })),
+            deliveryAddress: deliveryAddress.trim() || 'Abuja Same-Day Dispatch',
+          }),
+        },
+        idemKeyRef.current
+      );
+
+      const data = (await res.json().catch(() => ({}))) as Partial<OrderReceipt> & {
+        error?: string;
+      };
+
+      if (!res.ok || !data.orderRef || typeof data.totalNgn !== 'number') {
+        setCheckoutError(
+          sanitizeConsumerMessage(
+            data.error || '',
+            'Could not complete checkout right now. Please try again.'
+          )
+        );
+        return;
+      }
+
+      idemKeyRef.current = '';
+      setOrderDone({
+        orderRef: data.orderRef,
+        subtotalNgn: typeof data.subtotalNgn === 'number' ? data.subtotalNgn : subtotalNgn,
+        deliveryNgn: typeof data.deliveryNgn === 'number' ? data.deliveryNgn : deliveryNgn,
+        totalNgn: data.totalNgn,
+        address: data.address || deliveryAddress.trim() || 'Abuja Same-Day Dispatch',
+      });
+      onClearCart();
+      trackEvent('checkout_confirmed', data.totalNgn, { itemCount: lineItems.length });
+      onNotify(`Order ${data.orderRef} confirmed · Same-day Abuja dispatch queued`, 'emerald');
+    } catch {
+      setCheckoutError('Connection paused before confirmation. Tap checkout again safely.');
+    } finally {
+      submittingRef.current = false;
+      setIsCheckingOut(false);
+    }
   };
 
   return (
@@ -91,7 +153,7 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
     >
       <div className="flex h-full w-full max-w-md flex-col border-l border-[#E4E4E7] bg-white shadow-xl">
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-[#E4E4E7] px-5 py-4">
+        <div className="flex items-center justify-between border-b border-[#E4E4E7] px-5 py-3.5">
           <div className="flex items-center gap-2">
             <ShoppingBag className="h-4 w-4 text-[#09090B]" aria-hidden="true" />
             <h2 className="text-base font-semibold text-[#09090B]">
@@ -102,10 +164,11 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
             type="button"
             onClick={() => {
               setOrderDone(null);
+              setCheckoutError('');
               onClose();
             }}
             aria-label="Close shopping bag"
-            className="min-h-[40px] min-w-[40px] flex items-center justify-center rounded-lg text-[#71717A] hover:bg-[#F4F4F5] hover:text-[#09090B]"
+            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#71717A] hover:bg-[#F4F4F5] hover:text-[#09090B]"
           >
             <X className="h-4 w-4" />
           </button>
@@ -114,18 +177,30 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-5">
           {orderDone ? (
-            <div className="rounded-xl border border-[#059669]/30 bg-[#059669]/5 p-5 space-y-3">
+            <div className="rounded-2xl border border-[#059669]/30 bg-[#059669]/5 p-5 space-y-3">
               <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#059669]">
                 <Check className="h-4 w-4" aria-hidden="true" />
-                Monnify Transfer Confirmed
+                Order Confirmed · Server Verified
               </div>
               <h3 className="text-lg font-bold text-[#09090B] font-mono tabular-nums">
                 {orderDone.orderRef}
               </h3>
-              <p className="text-sm text-[#09090B]">
-                Total Settled:{' '}
-                <strong className="tabular-nums">{formatNaira(orderDone.totalNgn)}</strong>
-              </p>
+              <dl className="space-y-1 text-xs border-t border-[#059669]/20 pt-2.5">
+                <div className="flex justify-between text-[#71717A]">
+                  <dt>Subtotal</dt>
+                  <dd className="tabular-nums text-[#09090B]">{formatNaira(orderDone.subtotalNgn)}</dd>
+                </div>
+                <div className="flex justify-between text-[#71717A]">
+                  <dt>Abuja Courier</dt>
+                  <dd className="tabular-nums text-[#09090B]">
+                    {orderDone.deliveryNgn === 0 ? 'Free' : formatNaira(orderDone.deliveryNgn)}
+                  </dd>
+                </div>
+                <div className="flex justify-between font-semibold text-[#09090B] pt-1">
+                  <dt>Total Settled</dt>
+                  <dd className="tabular-nums">{formatNaira(orderDone.totalNgn)}</dd>
+                </div>
+              </dl>
               <p className="text-xs text-[#71717A]">
                 Same-day Abuja courier assigned for: <strong className="text-[#09090B]">{orderDone.address}</strong>.
               </p>
@@ -135,7 +210,7 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                   setOrderDone(null);
                   onClose();
                 }}
-                className="mt-2 w-full min-h-[44px] rounded-lg bg-[#09090B] py-2.5 text-xs font-medium text-white hover:bg-[#27272A]"
+                className="mt-2 w-full min-h-[44px] rounded-xl bg-[#09090B] py-2.5 text-xs font-medium text-white hover:bg-[#27272A]"
               >
                 Continue Browsing
               </button>
@@ -165,12 +240,15 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                     </p>
 
                     <div className="mt-2.5 flex items-center gap-2">
-                      <div className="inline-flex items-center rounded-lg border border-[#E4E4E7]">
+                      <div className="inline-flex items-center rounded-xl border border-[#E4E4E7]">
                         <button
                           type="button"
-                          onClick={() => onUpdateQty(product.id, -1)}
+                          onClick={() => {
+                            idemKeyRef.current = '';
+                            onUpdateQty(product.id, -1);
+                          }}
                           aria-label={`Decrease quantity of ${product.name}`}
-                          className="min-h-[34px] min-w-[34px] flex items-center justify-center text-[#09090B] hover:bg-[#F4F4F5]"
+                          className="min-h-[44px] min-w-[44px] flex items-center justify-center text-[#09090B] hover:bg-[#F4F4F5]"
                         >
                           <Minus className="h-3.5 w-3.5" />
                         </button>
@@ -179,9 +257,12 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                         </span>
                         <button
                           type="button"
-                          onClick={() => onUpdateQty(product.id, 1)}
+                          onClick={() => {
+                            idemKeyRef.current = '';
+                            onUpdateQty(product.id, 1);
+                          }}
                           aria-label={`Increase quantity of ${product.name}`}
-                          className="min-h-[34px] min-w-[34px] flex items-center justify-center text-[#09090B] hover:bg-[#F4F4F5]"
+                          className="min-h-[44px] min-w-[44px] flex items-center justify-center text-[#09090B] hover:bg-[#F4F4F5]"
                         >
                           <Plus className="h-3.5 w-3.5" />
                         </button>
@@ -189,9 +270,12 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
 
                       <button
                         type="button"
-                        onClick={() => onRemoveItem(product.id)}
+                        onClick={() => {
+                          idemKeyRef.current = '';
+                          onRemoveItem(product.id);
+                        }}
                         aria-label={`Remove ${product.name} from bag`}
-                        className="min-h-[34px] min-w-[34px] flex items-center justify-center rounded-lg text-[#71717A] hover:bg-[#F4F4F5] hover:text-[#DC2626]"
+                        className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-xl text-[#71717A] hover:bg-[#F4F4F5] hover:text-[#DC2626]"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
@@ -212,15 +296,18 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                   id="cart-delivery-address"
                   type="text"
                   value={deliveryAddress}
-                  onChange={(e) => setDeliveryAddress(e.target.value)}
-                  className="mt-1.5 w-full min-h-[42px] rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] px-3 py-2 text-sm text-[#09090B] focus:border-[#09090B] focus:bg-white focus:outline-none"
+                  onChange={(e) => {
+                    idemKeyRef.current = '';
+                    setDeliveryAddress(e.target.value);
+                  }}
+                  className="mt-1.5 w-full min-h-[44px] rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] px-3 py-2 text-sm text-[#09090B] focus:border-[#09090B] focus:bg-white focus:outline-none"
                 />
               </div>
 
               {/* Monnify Account Box */}
-              <div className="rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] p-3.5">
+              <div className="rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] p-3.5">
                 <div className="flex items-center justify-between text-xs text-[#71717A]">
-                  <span>Monnify Retail Virtual Account</span>
+                  <span>Monnify Retail Account</span>
                   <span>Moniepoint MFB</span>
                 </div>
                 <div className="mt-1.5 flex items-center justify-between gap-2">
@@ -230,9 +317,9 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                   <button
                     type="button"
                     onClick={handleCopyAccount}
-                    className="inline-flex items-center gap-1 rounded-md border border-[#E4E4E7] bg-white px-2.5 py-1 text-xs font-medium text-[#09090B] hover:bg-[#F4F4F5]"
+                    className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-[#E4E4E7] bg-white px-3 py-1.5 text-xs font-medium text-[#09090B] hover:bg-[#F4F4F5]"
                   >
-                    {copied ? <Check className="h-3 w-3 text-[#059669]" /> : <Copy className="h-3 w-3" />}
+                    {copied ? <Check className="h-3.5 w-3.5 text-[#059669]" /> : <Copy className="h-3.5 w-3.5" />}
                     {copied ? 'Copied' : 'Copy'}
                   </button>
                 </div>
@@ -243,7 +330,16 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
 
         {/* Footer Totals & Checkout */}
         {lineItems.length > 0 && !orderDone && (
-          <div className="border-t border-[#E4E4E7] bg-[#FAFAFA] p-5 space-y-3">
+          <div className="border-t border-[#E4E4E7] bg-[#FAFAFA] p-5 pb-[calc(1.25rem+env(safe-area-inset-bottom))] space-y-3">
+            {checkoutError && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-xl border border-[#D97706]/40 bg-[#D97706]/5 p-2.5 text-xs text-[#92400E]"
+              >
+                <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+                <span>{checkoutError}</span>
+              </div>
+            )}
             <div className="space-y-1.5 text-xs">
               <div className="flex justify-between text-[#71717A]">
                 <span>Subtotal</span>
@@ -264,10 +360,19 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
             </div>
             <button
               type="button"
+              disabled={isCheckingOut}
+              aria-busy={isCheckingOut}
               onClick={handleCheckout}
-              className="w-full min-h-[46px] rounded-lg bg-[#09090B] py-2.5 text-sm font-semibold text-white hover:bg-[#27272A] transition-colors"
+              className="w-full min-h-[48px] inline-flex items-center justify-center gap-2 rounded-xl bg-[#09090B] py-2.5 text-sm font-semibold text-white hover:bg-[#27272A] disabled:opacity-60 disabled:cursor-not-allowed transition-colors"
             >
-              Confirm Monnify Checkout
+              {isCheckingOut ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                  Confirming Order…
+                </>
+              ) : (
+                'Confirm Monnify Checkout'
+              )}
             </button>
           </div>
         )}

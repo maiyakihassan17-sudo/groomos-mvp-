@@ -1,16 +1,22 @@
-import React, { useCallback, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { Check, CloudOff, Info } from 'lucide-react';
 import {
   AdCampaign,
   BookingTicket,
   CartItem,
+  CustomerPreferencesRecord,
+  CustomerProfileRecord,
   FaceShape,
   Gender,
   HairGoal,
   MapFilter,
   NavTab,
+  OnboardingTrack,
+  PaymentMode,
   ProductItem,
   QueueEntry,
+  SalonPartnerDraft,
+  SavedLookItem,
   SavedScanResult,
   SavedTryOnResult,
   ScanSubMode,
@@ -18,30 +24,48 @@ import {
   ShopLocation,
   StylistSplitConfig,
   ToastMessage,
+  TouchUpReminder,
+  UserLocationContext,
 } from './types/groomos';
 import {
-  ABUJA_LOCATIONS,
+  ALL_PILOT_LOCATIONS,
   INITIAL_AD_CAMPAIGNS,
   INITIAL_QUEUE_ENTRIES,
   INITIAL_STYLIST_SPLITS,
   SHOP_PRODUCTS,
 } from './data/seedData';
 import { calculateCommissionSplit, formatNaira } from './utils/groomLogic';
+import { DEFAULT_USER_LOCATION } from './utils/locationLogic';
+import {
+  DISTRICT_COORDS,
+  serializePartnerToShopLocation,
+} from './utils/validationSchemas';
 import { useLocalStorageState } from './hooks/useLocalStorageState';
 import { useOnlineStatus } from './hooks/usePWAInstall';
+import { ensureSessionToken } from './utils/apiClient';
+import { installWebVitalsObserver, trackEvent } from './utils/telemetry';
 import { NavigationShell } from './components/NavigationShell';
+import { RouteErrorBoundary } from './components/RouteErrorBoundary';
 import { StyleScanView } from './components/StyleScanView';
 import { NearbyMapView } from './components/NearbyMapView';
 import { BookQueueView } from './components/BookQueueView';
 import { ShopView } from './components/ShopView';
 import { CartDrawer } from './components/CartDrawer';
 import { PortalView } from './components/PortalView';
+import { OnboardingModal } from './components/OnboardingModal';
+import { StudioReviewsModal } from './components/StudioReviewsModal';
 
 export default function App() {
   const isOnline = useOnlineStatus();
 
   const [activeTab, setActiveTab] = useState<NavTab>('scan');
-  const [portalSubTab, setPortalSubTab] = useState<'salon' | 'ads'>('salon');
+  const [portalSubTab, setPortalSubTab] = useState<'salon' | 'ads' | 'admin'>('salon');
+  const [slotVersions, setSlotVersions] = useState<Record<string, number>>({});
+  const [paymentMode, setPaymentMode] = useState<PaymentMode>('sandbox');
+  const [reviewModalShop, setReviewModalShop] = useState<ShopLocation | null>(null);
+  const [ratingOverrides, setRatingOverrides] = useState<
+    Record<string, { rating: number; reviewCount: number }>
+  >({});
 
   // Module 1 state
   const [scanSubMode, setScanSubMode] = useState<ScanSubMode>('face-shape');
@@ -50,16 +74,21 @@ export default function App() {
   const [hairGoal, setHairGoal] = useState<HairGoal>('Protective/Long');
 
   // Module 2 & 3 cross-module discovery/booking selection
-  const [selectedShopId, setSelectedShopId] = useState<string>(ABUJA_LOCATIONS[0].id);
+  const [selectedShopId, setSelectedShopId] = useState<string>(ALL_PILOT_LOCATIONS[0].id);
+  const [preselectedServiceId, setPreselectedServiceId] = useState<string | null>(null);
   const [mapFilter, setMapFilter] = useState<MapFilter>('All');
   const [mapStyleFilterTag, setMapStyleFilterTag] = useState<string | null>(null);
+  const [userLocation, setUserLocation] = useLocalStorageState<UserLocationContext>(
+    'groomos_user_location_v1',
+    DEFAULT_USER_LOCATION
+  );
 
   // Module 4 Shop state
   const [shopCategory, setShopCategory] = useState<ShopCategory>('All');
   const [shopStyleHint, setShopStyleHint] = useState<string | null>(null);
   const [isCartOpen, setIsCartOpen] = useState(false);
 
-  // Persistent state in localStorage
+  // Persistent state in localStorage (session tokens are NEVER stored here)
   const [bookings, setBookings] = useLocalStorageState<BookingTicket[]>('groomos_bookings_v1', []);
   const [cart, setCart] = useLocalStorageState<CartItem[]>('groomos_cart_v1', []);
   const [campaigns, setCampaigns] = useLocalStorageState<AdCampaign[]>(
@@ -86,22 +115,144 @@ export default function App() {
     'groomos_latest_tryon_v1',
     null
   );
+  const [savedLooks, setSavedLooks] = useLocalStorageState<SavedLookItem[]>(
+    'groomos_saved_looks_v1',
+    []
+  );
+  const [reminders, setReminders] = useLocalStorageState<TouchUpReminder[]>(
+    'groomos_touchup_reminders_v1',
+    []
+  );
+  const [customerRecord, setCustomerRecord] = useLocalStorageState<{
+    profile: CustomerProfileRecord;
+    preferences: CustomerPreferencesRecord;
+  } | null>('groomos_customer_profile_v1', null);
+  const [partnerDraft, setPartnerDraft] = useLocalStorageState<SalonPartnerDraft | null>(
+    'groomos_partner_draft_v1',
+    null
+  );
+  const [onboardingOpen, setOnboardingOpen] = useState(false);
+  const [onboardingTrack, setOnboardingTrack] = useState<OnboardingTrack>('customer');
+  const [preselectedChairId, setPreselectedChairId] = useState<string | null>(null);
 
+  const partnerShopLocation = partnerDraft ? serializePartnerToShopLocation(partnerDraft) : null;
+  const baseLocations: ShopLocation[] = partnerShopLocation
+    ? [...ALL_PILOT_LOCATIONS, partnerShopLocation]
+    : ALL_PILOT_LOCATIONS;
+  const allLocations: ShopLocation[] = baseLocations.map((loc) => {
+    const ov = ratingOverrides[loc.id];
+    return ov ? { ...loc, rating: ov.rating, reviewCount: ov.reviewCount } : loc;
+  });
+
+  const handleOpenOnboarding = useCallback((track: OnboardingTrack) => {
+    setOnboardingTrack(track);
+    setOnboardingOpen(true);
+  }, []);
+
+  const handleCustomerCompleted = useCallback(
+    (profile: CustomerProfileRecord, preferences: CustomerPreferencesRecord) => {
+      setCustomerRecord({ profile, preferences });
+      if (preferences.hairContext === 'men' || preferences.hairContext === 'women') {
+        setGender(preferences.hairContext);
+      }
+      const coords =
+        preferences.locationConsent &&
+        typeof preferences.lat === 'number' &&
+        typeof preferences.lng === 'number'
+          ? { lat: preferences.lat, lng: preferences.lng, source: 'gps' as const }
+          : { ...(DISTRICT_COORDS[preferences.district] ?? DISTRICT_COORDS['Wuse II']), source: 'area' as const };
+      setUserLocation({
+        label: `${preferences.district}, Abuja`,
+        source: coords.source,
+        lat: coords.lat,
+        lng: coords.lng,
+        district: preferences.district,
+      });
+    },
+    [setCustomerRecord, setUserLocation]
+  );
+
+  const handlePartnerSaved = useCallback(
+    (partner: SalonPartnerDraft, shopLocation: ShopLocation | null) => {
+      setPartnerDraft(partner);
+      if (shopLocation) {
+        setSelectedShopId(shopLocation.id);
+      }
+    },
+    [setPartnerDraft]
+  );
+
+  const handlePartnerStatusChanged = useCallback(
+    (updated: SalonPartnerDraft) => {
+      if (partnerDraft?.id && updated.id === partnerDraft.id) {
+        setPartnerDraft(updated);
+      }
+    },
+    [partnerDraft?.id, setPartnerDraft]
+  );
+
+  const handleReviewSummaryUpdated = useCallback(
+    (shopId: string, rating: number, reviewCount: number) => {
+      setRatingOverrides((prev) => ({
+        ...prev,
+        [shopId]: { rating, reviewCount },
+      }));
+    },
+    []
+  );
+
+  // Bootstrap in-memory session, Web Vitals telemetry, catalog config, and session bookings
+  useEffect(() => {
+    installWebVitalsObserver();
+    void ensureSessionToken().then(async (token) => {
+      if (!token) return;
+      try {
+        const res = await fetch('/api/bookings', {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as { bookings?: BookingTicket[] };
+        if (Array.isArray(data.bookings) && data.bookings.length > 0) {
+          setBookings((prev) => {
+            const seen = new Set(data.bookings!.map((b) => b.id));
+            return [...data.bookings!, ...prev.filter((b) => !seen.has(b.id))];
+          });
+        }
+      } catch {
+        // Offline / slow network fallback keeps local bookings active
+      }
+    });
+    fetch('/api/catalog')
+      .then(async (res) => {
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          slotVersions?: Record<string, number>;
+          paymentMode?: PaymentMode;
+        };
+        if (data.slotVersions && typeof data.slotVersions === 'object') {
+          setSlotVersions(data.slotVersions);
+        }
+        if (data.paymentMode === 'live' || data.paymentMode === 'sandbox') {
+          setPaymentMode(data.paymentMode);
+        }
+      })
+      .catch(() => {
+        // Offline / slow network fallback keeps local catalog active
+      });
+  }, []);
+
+  const handleSlotVersionUpdate = useCallback((slotKey: string, version: number) => {
+    setSlotVersions((prev) => ({ ...prev, [slotKey]: version }));
+  }, []);
+
+  // Scroll-to-top fires STRICTLY on primary tab/route changes
   const handleSelectTab = useCallback((tab: NavTab) => {
-    setActiveTab(tab);
-    window.scrollTo({ top: 0, behavior: 'auto' });
-  }, []);
-
-  const handleQuickJumpScanMode = useCallback((subMode: ScanSubMode) => {
-    setScanSubMode(subMode);
-    setActiveTab('scan');
-    window.scrollTo({ top: 0, behavior: 'auto' });
-  }, []);
-
-  const handleQuickJumpPortalMode = useCallback((subTab: 'salon' | 'ads') => {
-    setPortalSubTab(subTab);
-    setActiveTab('portal');
-    window.scrollTo({ top: 0, behavior: 'auto' });
+    setActiveTab((prev) => {
+      if (prev !== tab) {
+        window.scrollTo({ top: 0, behavior: 'auto' });
+      }
+      return tab;
+    });
   }, []);
 
   // Toast notifications
@@ -121,7 +272,7 @@ export default function App() {
   // Cross-module handlers from AI Style Scan
   const handleFindStylistsFromScan = (styleTag: string) => {
     const normalized = styleTag.toLowerCase();
-    const matchedShop = ABUJA_LOCATIONS.find((s) =>
+    const matchedShop = allLocations.find((s) =>
       s.verifiedStyles.some((tag) => tag.toLowerCase().includes(normalized))
     );
     setMapStyleFilterTag(styleTag);
@@ -158,17 +309,37 @@ export default function App() {
   // Map -> Book & Queue
   const handleBookSlotFromMap = (shop: ShopLocation) => {
     setSelectedShopId(shop.id);
+    setPreselectedServiceId(null);
     handleSelectTab('book');
   };
 
+  // Scan / Try-On / Profile 1-tap "Book This Style Here" -> Pre-fill exact studio + service (+ optional chair)
+  const handleBookStyleHere = useCallback(
+    (shopId: string, serviceId: string, styleName: string, chairId?: string) => {
+      setSelectedShopId(shopId);
+      setPreselectedServiceId(serviceId);
+      setPreselectedChairId(chairId ?? null);
+      handleSelectTab('book');
+      const studio = allLocations.find((s) => s.id === shopId);
+      notify(
+        `Pre-filled ${styleName} at ${studio?.name ?? 'selected studio'}`,
+        'obsidian'
+      );
+    },
+    [allLocations, handleSelectTab, notify]
+  );
+
   // Booking Confirmation -> Persist + Push to Salon OS Floor Queue + Toast
   const handleConfirmBooking = (ticket: BookingTicket) => {
-    setBookings((prev) => [ticket, ...prev]);
-    const studio = ABUJA_LOCATIONS.find((s) => s.id === ticket.shopId);
+    setBookings((prev) => {
+      if (prev.some((b) => b.id === ticket.id)) return prev;
+      return [ticket, ...prev];
+    });
+    const studio = allLocations.find((s) => s.id === ticket.shopId);
     const stylistName = studio?.leadStylist ?? 'Amina';
 
     const newQueueEntry: QueueEntry = {
-      id: `q-${Date.now()}`,
+      id: `q-${ticket.id}`,
       queueCode: ticket.queueCode,
       customerName: ticket.customerName,
       serviceName: ticket.serviceName,
@@ -181,7 +352,10 @@ export default function App() {
         minute: '2-digit',
       }),
     };
-    setQueue((prev) => [newQueueEntry, ...prev]);
+    setQueue((prev) => {
+      if (prev.some((q) => q.id === newQueueEntry.id)) return prev;
+      return [newQueueEntry, ...prev];
+    });
     notify(
       `${formatNaira(ticket.depositPaidNgn)} deposit locked · Split scheduled for ${stylistName}`,
       'emerald'
@@ -199,6 +373,7 @@ export default function App() {
       }
       return [...prev, { productId: product.id, quantity: 1 }];
     });
+    trackEvent('bag_added', product.priceNgn, { productId: product.id, category: product.category });
     notify(`Added ${product.name} to bag`, 'obsidian');
   };
 
@@ -307,18 +482,50 @@ export default function App() {
     notify(`Launched "${created.title}" live across GroomOS`, 'cobalt');
   };
 
+  const handleToggleSaveLook = useCallback(
+    (look: SavedLookItem) => {
+      setSavedLooks((prev) => {
+        const exists = prev.some((item) => item.name.toLowerCase() === look.name.toLowerCase());
+        if (exists) {
+          notify(`Removed ${look.name} from Saved Looks`, 'obsidian');
+          return prev.filter((item) => item.name.toLowerCase() !== look.name.toLowerCase());
+        }
+        notify(`Saved ${look.name} to your Profile`, 'emerald');
+        return [look, ...prev].slice(0, 12);
+      });
+    },
+    [notify, setSavedLooks]
+  );
+
+  const handleAddReminder = useCallback(
+    (reminder: TouchUpReminder) => {
+      setReminders((prev) => {
+        const filtered = prev.filter((r) => r.id !== reminder.id);
+        return [reminder, ...filtered].slice(0, 8);
+      });
+      notify(`Reminder set · ${reminder.cadenceLabel} (${reminder.dueDateLabel})`, 'emerald');
+    },
+    [notify, setReminders]
+  );
+
+  const handleDeleteReminder = useCallback(
+    (id: string) => {
+      setReminders((prev) => prev.filter((r) => r.id !== id));
+      notify('Touch-up reminder removed', 'obsidian');
+    },
+    [notify, setReminders]
+  );
+
   const cartCount = cart.reduce((sum, item) => sum + item.quantity, 0);
 
   return (
-    <div className="min-h-screen bg-[#FAFAFA] text-[#09090B] pb-28 md:pb-12">
+    <div className="min-h-screen bg-[#FAFAFA] text-[#09090B] pb-[calc(5.5rem+env(safe-area-inset-bottom))] md:pb-12">
       <NavigationShell
         activeTab={activeTab}
         onSelectTab={handleSelectTab}
         cartCount={cartCount}
         bookingsCount={bookings.length}
         onOpenCart={() => setIsCartOpen(true)}
-        onQuickJumpScanMode={handleQuickJumpScanMode}
-        onQuickJumpPortalMode={handleQuickJumpPortalMode}
       />
 
       {!isOnline && (
@@ -333,81 +540,135 @@ export default function App() {
         </div>
       )}
 
-      <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6 sm:py-8 lg:px-8">
+      <main className="mx-auto max-w-7xl px-4 py-5 sm:px-6 sm:py-8 lg:px-8">
         {activeTab === 'scan' && (
-          <StyleScanView
-            subMode={scanSubMode}
-            onChangeSubMode={setScanSubMode}
-            gender={gender}
-            onChangeGender={setGender}
-            faceShape={faceShape}
-            onChangeFaceShape={setFaceShape}
-            hairGoal={hairGoal}
-            onChangeHairGoal={setHairGoal}
-            savedScan={savedScan}
-            onSaveScan={setSavedScan}
-            savedTryOn={savedTryOn}
-            onSaveTryOn={setSavedTryOn}
-            campaigns={campaigns}
-            onFindStylists={handleFindStylistsFromScan}
-            onShopStyleNeeds={handleShopNeedsFromScan}
-            onSponsoredClick={handleSponsoredClick}
-            onNotify={notify}
-          />
+          <RouteErrorBoundary routeName="Style Scan">
+            <StyleScanView
+              subMode={scanSubMode}
+              onChangeSubMode={setScanSubMode}
+              gender={gender}
+              onChangeGender={setGender}
+              faceShape={faceShape}
+              onChangeFaceShape={setFaceShape}
+              hairGoal={hairGoal}
+              onChangeHairGoal={setHairGoal}
+              locations={allLocations}
+              userLocation={userLocation}
+              onChangeLocation={setUserLocation}
+              savedScan={savedScan}
+              onSaveScan={setSavedScan}
+              savedTryOn={savedTryOn}
+              onSaveTryOn={setSavedTryOn}
+              savedLooks={savedLooks}
+              onToggleSaveLook={handleToggleSaveLook}
+              reminders={reminders}
+              onAddReminder={handleAddReminder}
+              campaigns={campaigns}
+              onFindStylists={handleFindStylistsFromScan}
+              onBookStyleHere={handleBookStyleHere}
+              onShopStyleNeeds={handleShopNeedsFromScan}
+              onSponsoredClick={handleSponsoredClick}
+              onNotify={notify}
+            />
+          </RouteErrorBoundary>
         )}
 
         {activeTab === 'map' && (
-          <NearbyMapView
-            locations={ABUJA_LOCATIONS}
-            selectedShopId={selectedShopId}
-            onSelectShop={setSelectedShopId}
-            activeFilter={mapFilter}
-            onChangeFilter={setMapFilter}
-            styleFilterTag={mapStyleFilterTag}
-            onClearStyleFilter={() => setMapStyleFilterTag(null)}
-            onBookSlot={handleBookSlotFromMap}
-          />
+          <RouteErrorBoundary routeName="Nearby Map">
+            <NearbyMapView
+              locations={allLocations}
+              selectedShopId={selectedShopId}
+              onSelectShop={setSelectedShopId}
+              activeFilter={mapFilter}
+              onChangeFilter={setMapFilter}
+              styleFilterTag={mapStyleFilterTag}
+              onClearStyleFilter={() => setMapStyleFilterTag(null)}
+              userLocation={userLocation}
+              onChangeLocation={setUserLocation}
+              onBookSlot={handleBookSlotFromMap}
+              onOpenReviews={(shop) => setReviewModalShop(shop)}
+            />
+          </RouteErrorBoundary>
         )}
 
         {activeTab === 'book' && (
-          <BookQueueView
-            locations={ABUJA_LOCATIONS}
-            selectedShopId={selectedShopId}
-            onSelectShop={setSelectedShopId}
-            bookings={bookings}
-            onConfirmBooking={handleConfirmBooking}
-            onNotify={notify}
-          />
+          <RouteErrorBoundary routeName="Book & Queue">
+            <BookQueueView
+              locations={allLocations}
+              selectedShopId={selectedShopId}
+              onSelectShop={setSelectedShopId}
+              preselectedServiceId={preselectedServiceId}
+              onClearPreselectedService={() => setPreselectedServiceId(null)}
+              preselectedChairId={preselectedChairId}
+              onClearPreselectedChair={() => setPreselectedChairId(null)}
+              partnerChairs={
+                partnerShopLocation && selectedShopId === partnerShopLocation.id
+                  ? partnerDraft?.chairs ?? []
+                  : []
+              }
+              customerProfile={customerRecord?.profile ?? null}
+              onOpenOnboarding={handleOpenOnboarding}
+              userLocation={userLocation}
+              bookings={bookings}
+              reminders={reminders}
+              onAddReminder={handleAddReminder}
+              slotVersions={slotVersions}
+              onSlotVersionUpdate={handleSlotVersionUpdate}
+              onConfirmBooking={handleConfirmBooking}
+              onNotify={notify}
+              paymentMode={paymentMode}
+              onOpenReviews={(shop) => setReviewModalShop(shop)}
+            />
+          </RouteErrorBoundary>
         )}
 
         {activeTab === 'shop' && (
-          <ShopView
-            products={SHOP_PRODUCTS}
-            activeCategory={shopCategory}
-            onChangeCategory={setShopCategory}
-            styleTagHint={shopStyleHint}
-            onClearStyleTagHint={() => setShopStyleHint(null)}
-            campaigns={campaigns}
-            onAddToCart={handleAddToCart}
-            onSponsoredClick={handleSponsoredClick}
-          />
+          <RouteErrorBoundary routeName="Shop">
+            <ShopView
+              products={SHOP_PRODUCTS}
+              activeCategory={shopCategory}
+              onChangeCategory={setShopCategory}
+              styleTagHint={shopStyleHint}
+              onClearStyleTagHint={() => setShopStyleHint(null)}
+              campaigns={campaigns}
+              onAddToCart={handleAddToCart}
+              onSponsoredClick={handleSponsoredClick}
+            />
+          </RouteErrorBoundary>
         )}
 
         {activeTab === 'portal' && (
-          <PortalView
-            offlineMode={offlineMode}
-            onToggleOffline={handleToggleOffline}
-            queue={queue}
-            onAddWalkIn={handleAddWalkIn}
-            onAdvanceQueueStatus={handleAdvanceQueueStatus}
-            stylistSplits={stylistSplits}
-            onUpdateStylistPct={handleUpdateStylistPct}
-            campaigns={campaigns}
-            onToggleCampaignActive={handleToggleCampaignActive}
-            onCreateCampaign={handleCreateCampaign}
-            subTab={portalSubTab}
-            onChangeSubTab={setPortalSubTab}
-          />
+          <RouteErrorBoundary routeName="Profile">
+            <PortalView
+              offlineMode={offlineMode}
+              onToggleOffline={handleToggleOffline}
+              queue={queue}
+              onAddWalkIn={handleAddWalkIn}
+              onAdvanceQueueStatus={handleAdvanceQueueStatus}
+              stylistSplits={stylistSplits}
+              onUpdateStylistPct={handleUpdateStylistPct}
+              campaigns={campaigns}
+              onToggleCampaignActive={handleToggleCampaignActive}
+              onCreateCampaign={handleCreateCampaign}
+              bookings={bookings}
+              savedScan={savedScan}
+              savedLooks={savedLooks}
+              onToggleSaveLook={handleToggleSaveLook}
+              reminders={reminders}
+              onDeleteReminder={handleDeleteReminder}
+              onBookStyleHere={handleBookStyleHere}
+              onOpenScan={() => handleSelectTab('scan')}
+              onOpenBook={() => handleSelectTab('book')}
+              subTab={portalSubTab}
+              onChangeSubTab={setPortalSubTab}
+              customerProfile={customerRecord?.profile ?? null}
+              customerPreferences={customerRecord?.preferences ?? null}
+              partnerDraft={partnerDraft}
+              onOpenOnboarding={handleOpenOnboarding}
+              onPartnerStatusChanged={handlePartnerStatusChanged}
+              onNotify={notify}
+            />
+          </RouteErrorBoundary>
         )}
       </main>
 
@@ -422,15 +683,34 @@ export default function App() {
         onNotify={notify}
       />
 
+      <OnboardingModal
+        isOpen={onboardingOpen}
+        initialTrack={onboardingTrack}
+        onClose={() => setOnboardingOpen(false)}
+        existingCustomer={customerRecord}
+        existingPartner={partnerDraft}
+        onCustomerCompleted={handleCustomerCompleted}
+        onPartnerSaved={handlePartnerSaved}
+        onNotify={notify}
+      />
+
+      <StudioReviewsModal
+        shop={reviewModalShop}
+        defaultAuthorName={customerRecord?.profile.fullName || ''}
+        onClose={() => setReviewModalShop(null)}
+        onSummaryUpdated={handleReviewSummaryUpdated}
+        onNotify={notify}
+      />
+
       {/* Minimalist Toast Notification */}
       <div
         aria-live="polite"
-        className="pointer-events-none fixed top-16 left-4 right-4 sm:left-auto sm:top-auto sm:bottom-5 sm:right-5 z-50 flex flex-col items-end gap-2 sm:max-w-sm"
+        className="pointer-events-none fixed bottom-[calc(env(safe-area-inset-bottom)+4.75rem)] md:bottom-5 left-4 right-4 md:left-auto md:right-5 z-50 flex flex-col items-end gap-2 md:max-w-sm"
       >
         {toasts.map((t) => (
           <div
             key={t.id}
-            className="pointer-events-auto flex w-full sm:w-auto items-center justify-between gap-2.5 rounded-lg border border-[#E4E4E7] bg-[#09090B] px-3.5 py-2.5 text-xs font-medium text-white shadow-lg"
+            className="pointer-events-auto flex w-full md:w-auto items-center justify-between gap-2.5 rounded-xl border border-[#27272A] bg-[#09090B] px-3.5 py-2.5 text-xs font-medium text-white shadow-lg"
           >
             <div className="flex items-center gap-2 min-w-0">
               {t.tone === 'emerald' ? (
@@ -438,13 +718,13 @@ export default function App() {
               ) : (
                 <Info className="h-3.5 w-3.5 shrink-0 text-[#2563EB]" aria-hidden="true" />
               )}
-              <span className="truncate">{t.message}</span>
+              <span className="leading-snug">{t.message}</span>
             </div>
             <button
               type="button"
               onClick={() => setToasts((prev) => prev.filter((item) => item.id !== t.id))}
               aria-label="Dismiss notification"
-              className="shrink-0 text-white/60 hover:text-white px-1"
+              className="shrink-0 text-white/60 hover:text-white min-w-[28px] min-h-[28px] flex items-center justify-center"
             >
               ×
             </button>

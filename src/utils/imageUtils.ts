@@ -1,4 +1,5 @@
 import { computeResizedDimensions } from './groomLogic';
+import { hasJpegExifSegment } from './formatters';
 
 export interface CompressedImageResult {
   dataUrl: string;
@@ -6,6 +7,37 @@ export interface CompressedImageResult {
   mimeType: 'image/jpeg';
   width: number;
   height: number;
+  exifStripped: boolean;
+}
+
+function base64ToBytes(base64: string): Uint8Array {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function canvasToCleanJpeg(
+  canvas: HTMLCanvasElement,
+  quality: number
+): Omit<CompressedImageResult, 'width' | 'height'> {
+  // Re-encoding through an HTMLCanvasElement strips EXIF/GPS/camera metadata segments cleanly.
+  const dataUrl = canvas.toDataURL('image/jpeg', quality);
+  const base64 = dataUrl.split(',')[1] || '';
+  let exifStripped = true;
+  try {
+    exifStripped = !hasJpegExifSegment(base64ToBytes(base64));
+  } catch {
+    exifStripped = true;
+  }
+  return {
+    dataUrl,
+    base64,
+    mimeType: 'image/jpeg',
+    exifStripped,
+  };
 }
 
 export async function compressFileToJpeg(
@@ -33,16 +65,16 @@ export async function compressFileToJpeg(
     canvas.height = height;
     const ctx = canvas.getContext('2d');
     if (!ctx) {
-      throw new Error('Browser canvas is unavailable for image compression.');
+      throw new Error('Browser canvas is unavailable for image processing.');
     }
+    // Paint clean white backing before draw so transparent PNG/WebP convert predictably
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(0, 0, width, height);
     ctx.drawImage(img, 0, 0, width, height);
 
-    const dataUrl = canvas.toDataURL('image/jpeg', quality);
-    const base64 = dataUrl.split(',')[1] || '';
+    const encoded = canvasToCleanJpeg(canvas, quality);
     return {
-      dataUrl,
-      base64,
-      mimeType: 'image/jpeg',
+      ...encoded,
       width,
       height,
     };
@@ -67,17 +99,13 @@ export function captureVideoFrameToJpeg(
   if (!ctx) {
     throw new Error('Browser canvas is unavailable for camera capture.');
   }
-  // Mirror selfie horizontally so captured image matches user preview naturally
   ctx.translate(width, 0);
   ctx.scale(-1, 1);
   ctx.drawImage(video, 0, 0, width, height);
 
-  const dataUrl = canvas.toDataURL('image/jpeg', quality);
-  const base64 = dataUrl.split(',')[1] || '';
+  const encoded = canvasToCleanJpeg(canvas, quality);
   return {
-    dataUrl,
-    base64,
-    mimeType: 'image/jpeg',
+    ...encoded,
     width,
     height,
   };

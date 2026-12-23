@@ -1,4 +1,4 @@
-import {
+import type {
   AdCampaign,
   AddOnItem,
   BookingTicket,
@@ -12,12 +12,11 @@ import {
   StyleFitVerdict,
   StyleRecommendation,
   VisionAnalysisResponse,
-} from '../types/groomos';
+} from '../types/groomos.ts';
 
-export function formatNaira(amount: number): string {
-  const safe = Math.round(Number.isFinite(amount) ? amount : 0);
-  return `₦${safe.toLocaleString('en-NG')}`;
-}
+import { formatDurationLabel, formatNaira } from './formatters.ts';
+
+export { formatNaira, formatDurationLabel };
 
 const FACE_THEORY_NOTES: Record<FaceShape, { women: string; men: string }> = {
   Oval: {
@@ -78,22 +77,22 @@ export function analyzeFaceAndGoal(
       name: 'Waist-Length Boho Knotless',
       priceNgn: 35000,
       priceLabel: '₦35,000',
-      durationLabel: '3.5 hrs',
+      durationLabel: '3 hr 30 min',
       reason: `Low-tension square parting tailored for ${faceShape.toLowerCase()} symmetry with soft human-hair curls.`,
       styleTag: 'Waist-Length Boho Knotless',
       shopCategory: 'Braids & Attachments',
-      matchScoreNote: '2.25" Jawline Harmony · Low Tension',
+      matchScoreNote: 'Low tension · Jawline harmony',
     },
     {
       id: 'rec-w-bob',
       name: '13x4 Bone Straight Bob Wig',
       priceNgn: 25000,
-      priceLabel: '₦25,000 install',
-      durationLabel: '1.5 hrs',
+      priceLabel: '₦25,000',
+      durationLabel: '1 hr 30 min',
       reason: `HD melted hairline angled to graze the jaw for ${faceShape.toLowerCase()} proportions.`,
       styleTag: '13x4 Bone Straight Bob Wig',
       shopCategory: 'Human Hair Wigs',
-      matchScoreNote: 'Precision Collarbone Frame',
+      matchScoreNote: 'Collarbone frame',
     },
     {
       id: 'rec-w-cornrows',
@@ -104,7 +103,7 @@ export function analyzeFaceAndGoal(
       reason: `Clean geometric stitch lines that lift the brow and protect natural edges under wigs or solo.`,
       styleTag: 'Sleek All-Back Cornrows',
       shopCategory: 'Edge & Hair Care',
-      matchScoreNote: 'Zero-Bulk Protective Base',
+      matchScoreNote: 'Protective base',
     },
   ];
 
@@ -114,53 +113,43 @@ export function analyzeFaceAndGoal(
       name: 'Low Taper Fade + Sponge Curls',
       priceNgn: 4000,
       priceLabel: '₦4,000',
-      durationLabel: '35 mins',
+      durationLabel: '35 min',
       reason: `Preserves C-cup fullness around ${faceShape.toLowerCase()} temples with defined natural coil texture on top.`,
       styleTag: 'Low Taper Fade + Sponge Curls',
       shopCategory: "Men's Fade & Beard Gear",
-      matchScoreNote: 'Natural Hairline Preservation',
+      matchScoreNote: 'Natural hairline',
     },
     {
       id: 'rec-m-skin',
       name: 'High Skin Fade + Full Beard Sculpt',
       priceNgn: 6500,
       priceLabel: '₦6,500',
-      durationLabel: '45 mins',
+      durationLabel: '45 min',
       reason: `Graduated foil fade and straight-razor cheek lines built to sharpen ${faceShape.toLowerCase()} jaw geometry.`,
       styleTag: 'High Skin Fade + Full Beard Sculpt',
       shopCategory: "Men's Fade & Beard Gear",
-      matchScoreNote: '2.25" Jaw Contour Alignment',
+      matchScoreNote: 'Jawline contour',
     },
     {
       id: 'rec-m-locs',
       name: 'Neat Dreadlock Retwist',
       priceNgn: 12000,
       priceLabel: '₦12,000',
-      durationLabel: '1 hr 15m',
+      durationLabel: '1 hr 15 min',
       reason: `Crisp palm-rolled sections with residue-free botanical lock wax and tapered nape cleanup.`,
       styleTag: 'Neat Dreadlock Retwist',
       shopCategory: 'Edge & Hair Care',
-      matchScoreNote: 'Clean Parting Grid',
+      matchScoreNote: 'Clean parting grid',
     },
   ];
 
   const baseList = gender === 'women' ? womenBase : menBase;
 
-  // Reorder subtly by Hair Goal so the #1 card aligns with goal while keeping all 3 recommended styles
   const reordered = [...baseList];
   if (hairGoal === 'Sharp/Executive') {
-    if (gender === 'women') {
-      // Bob wig first for executive polish
-      reordered.splice(0, 3, baseList[1], baseList[0], baseList[2]);
-    } else {
-      // High Skin Fade + Full Beard Sculpt first
-      reordered.splice(0, 3, baseList[1], baseList[0], baseList[2]);
-    }
-  } else if (hairGoal === 'Low Maintenance') {
-    if (gender === 'women') {
-      // Sleek All-Back Cornrows first
-      reordered.splice(0, 3, baseList[2], baseList[0], baseList[1]);
-    }
+    reordered.splice(0, 3, baseList[1], baseList[0], baseList[2]);
+  } else if (hairGoal === 'Low Maintenance' && gender === 'women') {
+    reordered.splice(0, 3, baseList[2], baseList[0], baseList[1]);
   }
 
   return {
@@ -203,17 +192,17 @@ export function mapVisionResponseToAnalysis(
     confidence: Math.max(1, Math.min(100, Math.round(vision.confidence))),
     source: 'gemini',
     proportionRuleSummary: vision.proportionSummary,
-    hairlineGuidance: `${GOAL_TAILORING[hairGoal]} Calibrated live via Gemini Vision Hair Theory.`,
+    hairlineGuidance: `${GOAL_TAILORING[hairGoal]} Calibrated from your uploaded photo proportions.`,
     recommendations: vision.recommendedStyles.slice(0, 3).map((rec, index) => ({
       id: `vision-rec-${index}-${Date.now()}`,
       name: rec.name,
       priceNgn: rec.estimatedPriceNGN,
       priceLabel: formatNaira(rec.estimatedPriceNGN),
-      durationLabel: rec.durationLabel,
+      durationLabel: formatDurationLabel(rec.durationLabel),
       reason: rec.whyItFits,
       styleTag: rec.mapFilterTag,
       shopCategory: rec.shopCategory,
-      matchScoreNote: `${vision.faceShape} AI Match`,
+      matchScoreNote: `${vision.faceShape} match`,
     })),
   };
 }

@@ -75,10 +75,28 @@ export interface ShopService {
   styleTag: string;
 }
 
+export type CityId = 'Abuja' | 'Lagos' | 'Port Harcourt';
+
+export type PaymentMode = 'live' | 'sandbox';
+
+export interface StudioReview {
+  id: string;
+  shopId: string;
+  authorName: string;
+  rating: number; // 1..5
+  styleTag: string;
+  comment: string;
+  beforeNote?: string;
+  afterNote?: string;
+  verifiedBooking: boolean;
+  createdAtIso: string;
+}
+
 export interface ShopLocation {
   id: string;
   name: string;
-  district: 'Wuse II' | 'Maitama' | 'Gwarinpa' | 'Utako' | 'Garki';
+  city?: CityId;
+  district: string;
   category: 'men' | 'women';
   distanceKm: number;
   waitMinutes: number;
@@ -92,8 +110,8 @@ export interface ShopLocation {
   sponsored?: boolean;
   lat: number;
   lng: number;
-  mapX: number; // percentage 0-100 on styled Abuja vector grid
-  mapY: number; // percentage 0-100 on styled Abuja vector grid
+  mapX: number; // percentage 0-100 on styled vector grid
+  mapY: number; // percentage 0-100 on styled vector grid
   address: string;
   leadStylist: string;
   services: ShopService[];
@@ -126,22 +144,35 @@ export interface CartItem {
   quantity: number;
 }
 
+export type ProfileRole = 'consumer' | 'studio';
+
 export interface BookingTicket {
   id: string;
   queueCode: string;
   shopId: string;
   shopName: string;
   district: string;
+  serviceId?: string;
   serviceName: string;
+  chairId?: string;
+  chairLabel?: string;
+  startAtIso?: string;
+  endAtIso?: string;
   customerName: string;
   addOnNames: string[];
   totalNgn: number;
+  quotedPriceKobo?: number;
   depositPaidNgn: number;
+  depositKobo?: number;
   balanceDueNgn: number;
   virtualAccountNumber: string;
   bankName: string;
   createdAtIso: string;
-  status: 'Confirmed' | 'Seated' | 'Completed';
+  paymentReference?: string;
+  paymentVerified?: boolean;
+  paymentMode?: PaymentMode;
+  slotVersion?: number;
+  status: 'Confirmed' | 'Pending Payment' | 'Seated' | 'Completed' | 'Cancelled' | 'No Show';
 }
 
 export interface QueueEntry {
@@ -220,23 +251,256 @@ export interface StyleCareProduct {
   shopCategory: Exclude<ShopCategory, 'All'>;
 }
 
+export interface UserLocationContext {
+  label: string;
+  source: 'gps' | 'area' | 'default';
+  lat: number;
+  lng: number;
+  city?: CityId;
+  district?: ShopLocation['district'];
+}
+
+export interface RankedSalonMatch {
+  shop: ShopLocation;
+  matchedServiceId: string;
+  matchedServiceName: string;
+  startingPriceNgn: number;
+  distanceKm: number;
+  travelMin: number;
+  isSpecialtyMatch: boolean;
+}
+
+export interface BonusStyleOption {
+  id: string;
+  isTarget: boolean;
+  name: string;
+  mapFilterTag: string;
+  shopCategory: Exclude<ShopCategory, 'All'>;
+  estimatedPriceNgn?: number;
+  durationLabel?: string;
+  whyItFits: string;
+  faceShapeSource: 'gemini' | 'manual';
+  fitAndCare: StyleFitAndCareResponse;
+}
+
 export interface StyleFitAndCareResponse {
   matchScore: number;
   verdict: StyleFitVerdict;
   whyAndSuggestions: string;
   hairCareRoutine: HairCareRoutine;
   recommendedProducts: StyleCareProduct[];
+  detectedFaceShape?: FaceShape;
+  faceConfidence?: number;
+  faceShapeSource?: 'gemini' | 'manual';
+  bonusStyles?: BonusStyleOption[];
+}
+
+export type CommitmentTier = 'Safe Upgrade' | 'Fresh Reset' | 'Bold Shift';
+
+export interface SavedLookItem {
+  id: string;
+  name: string;
+  mapFilterTag: string;
+  shopCategory: Exclude<ShopCategory, 'All'>;
+  estimatedPriceNgn?: number;
+  faceShape: FaceShape;
+  faceShapeSource: 'gemini' | 'manual';
+  commitmentTier: CommitmentTier;
+  whyItFits: string;
+  savedAtIso: string;
+}
+
+export interface GrowOutCheckpoint {
+  phase: string;
+  timingLabel: string;
+  tip: string;
+}
+
+export interface TouchUpReminder {
+  id: string;
+  styleName: string;
+  shopId: string;
+  shopName: string;
+  serviceId: string;
+  chairId?: string;
+  chairLabel?: string;
+  cadenceDays: number;
+  cadenceLabel: string;
+  dueDateIso: string;
+  dueDateLabel: string;
+}
+
+export interface VerifiedLookExample {
+  id: string;
+  styleName: string;
+  studioName: string;
+  shopId: string;
+  serviceId: string;
+  district: string;
+  priceNgn: number;
+  durationLabel: string;
+  image: string;
+  faceShapeTag: string;
+}
+
+export interface BarberReceiptPayload {
+  styleName: string;
+  commitmentTier: CommitmentTier;
+  faceShape: FaceShape;
+  faceShapeSourceLabel: 'Vision Scan' | 'Manual Override';
+  guardOrPartingNote: string;
+  weekOneNote: string;
+  weekThreeNote: string;
+  priceRangeLabel: string;
+  closestStudioLabel: string;
+  closestStudioDistrict: string;
+  travelLabel: string;
+  expectedLifespan: string;
+  createdDateLabel: string;
 }
 
 export interface SavedTryOnResult {
   beforeDataUrl: string;
   afterDataUrl: string | null;
   tryOnError: string | null;
+  tryOnUnavailableReason?: 'quota' | 'network' | 'invalid' | null;
+  tryOnRequiresPaidKey?: boolean;
   referenceLabel: string;
   referenceMapTag: string;
   gender: Gender;
   fitAndCare: StyleFitAndCareResponse | null;
   fitError: string | null;
   createdAtIso: string;
+  detectedFaceShape?: FaceShape;
+  faceConfidence?: number;
+  faceShapeSource?: 'gemini' | 'manual';
+  bonusStyles?: BonusStyleOption[];
+  activeStyleId?: string;
 }
 
+// --- Onboarding, Salon Partner Catalog & Booking State Machine Types ---
+
+export type UserRole = 'customer' | 'salon_owner';
+export type OnboardingTrack = 'customer' | 'salon_owner';
+export type VerificationStatus = 'draft' | 'pending_review' | 'verified' | 'suspended';
+export type PayoutStatus = 'payout_pending' | 'active' | 'hold';
+export type HairContext = 'men' | 'women' | 'unisex';
+export type BudgetTier = 'value' | 'mid' | 'premium';
+export type WeekDay = 'mon' | 'tue' | 'wed' | 'thu' | 'fri' | 'sat' | 'sun';
+
+export type BookingState =
+  | 'pending_payment'
+  | 'confirmed'
+  | 'seated'
+  | 'completed'
+  | 'cancelled'
+  | 'no_show';
+
+export interface OpeningHoursDay {
+  open: string; // HH:mm
+  close: string; // HH:mm
+  closed: boolean;
+}
+
+export type SalonOpeningHours = Record<WeekDay, OpeningHoursDay>;
+
+export interface CustomerProfileRecord {
+  id: string;
+  role: UserRole;
+  fullName: string;
+  displayHandle: string;
+  phoneE164?: string;
+  email?: string;
+  avatarUrl?: string;
+  onboardingCompletedAt?: string;
+  otpVerified?: boolean;
+}
+
+export interface CustomerPreferencesRecord {
+  hairContext: HairContext;
+  hairTexture?: string;
+  budgetTier: BudgetTier;
+  touchupIntervalDays: number | null;
+  touchupRemindersEnabled: boolean;
+  city: string;
+  district: ShopLocation['district'];
+  locationConsent: boolean;
+  locationConsentAt?: string;
+  lat?: number;
+  lng?: number;
+}
+
+export interface CustomerOnboardingPayload {
+  fullName: string;
+  displayHandle: string;
+  phoneE164?: string;
+  email?: string;
+  avatarUrl?: string;
+  hairContext: HairContext;
+  hairTexture?: string;
+  budgetTier: BudgetTier;
+  touchupIntervalDays: number | null;
+  touchupRemindersEnabled: boolean;
+  city: string;
+  district: ShopLocation['district'];
+  locationConsent: boolean;
+  lat?: number;
+  lng?: number;
+}
+
+export interface SalonChair {
+  id: string;
+  label: string;
+  stylistName: string;
+  isActive: boolean;
+  sortOrder: number;
+}
+
+export interface CatalogServiceItem {
+  id: string;
+  name: string;
+  category: string;
+  styleTags: string[];
+  durationMinutes: number;
+  priceKobo: number;
+  depositBps: number; // 0..10000 (e.g. 3000 = 30%)
+  depositKobo?: number; // server-derived
+  walkInAllowed: boolean;
+  chairId?: string | null;
+  aftercareNote?: string;
+  isActive: boolean;
+  sortOrder: number;
+}
+
+export interface SalonPartnerDraft {
+  id?: string;
+  ownerSessionId?: string;
+  studioName: string;
+  cacNote?: string;
+  contactPhoneE164: string;
+  whatsappPhoneE164: string;
+  category: HairContext;
+  city: string;
+  district: ShopLocation['district'];
+  addressLandmark: string;
+  lat: number;
+  lng: number;
+  openingHours: SalonOpeningHours;
+  cancellationPolicy: string;
+  payoutBankName?: string;
+  payoutAccountLast4?: string;
+  payoutStatus: PayoutStatus;
+  verificationStatus: VerificationStatus;
+  isActive: boolean;
+  chairs: SalonChair[];
+  services: CatalogServiceItem[];
+  updatedAtIso?: string;
+}
+
+export interface WebhookEventRecord {
+  eventId: string;
+  provider: 'monnify';
+  paymentReference: string;
+  payloadHash: string;
+  processedAtIso: string;
+}

@@ -1,30 +1,64 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  Bell,
+  Bookmark,
   Camera,
   Check,
+  Clock,
   Download,
+  ImageOff,
   MapPin,
+  ReceiptText,
   RefreshCw,
   RotateCcw,
   Share2,
+  ShieldCheck,
   ShoppingBag,
   Sparkles,
   Upload,
+  Users,
   X,
 } from 'lucide-react';
 import {
+  BarberReceiptPayload,
+  BonusStyleOption,
+  FaceShape,
   Gender,
+  SavedLookItem,
   SavedTryOnResult,
   ShopCategory,
+  ShopLocation,
   StyleFitAndCareResponse,
   StylePresetItem,
+  TouchUpReminder,
+  UserLocationContext,
 } from '../types/groomos';
 import { SAMPLE_FACE_ASSETS, STYLE_TRYON_PRESETS } from '../data/seedData';
 import {
   buildTryOnWhatsAppUrl,
+  formatNaira,
   getVerdictBadgeTone,
 } from '../utils/groomLogic';
+import {
+  formatPercent,
+  sanitizeConsumerMessage,
+} from '../utils/formatters';
+import {
+  buildBonusFaceShapeStyles,
+  rankSalonsForStyle,
+} from '../utils/locationLogic';
+import {
+  assignCommitmentTier,
+  buildBarberReceiptData,
+  buildGrowOutTimeline,
+  buildVerifiedLookExamples,
+  computeTouchUpReminder,
+  formatSourceBadgeLabel,
+  getDefaultTouchUpCadence,
+} from '../utils/shareAndRetention';
+import { apiFetch } from '../utils/apiClient';
+import { trackEvent } from '../utils/telemetry';
 import {
   captureVideoFrameToJpeg,
   CompressedImageResult,
@@ -32,17 +66,29 @@ import {
   fetchUrlToCompressedJpeg,
 } from '../utils/imageUtils';
 import { BeforeAfterSlider } from './BeforeAfterSlider';
+import { LocationContextBar } from './LocationContextBar';
+import { BarberReceiptModal } from './BarberReceiptModal';
+import { AskFriendModal } from './AskFriendModal';
 
 interface TryOnStyleViewProps {
   gender: Gender;
+  locations: ShopLocation[];
+  userLocation: UserLocationContext;
+  onChangeLocation: (next: UserLocationContext) => void;
   savedTryOn: SavedTryOnResult | null;
   onSaveTryOn: (result: SavedTryOnResult | null) => void;
+  savedLooks: SavedLookItem[];
+  onToggleSaveLook: (look: SavedLookItem) => void;
+  reminders: TouchUpReminder[];
+  onAddReminder: (reminder: TouchUpReminder) => void;
   onBookLook: (styleTag: string) => void;
+  onBookStyleHere: (shopId: string, serviceId: string, styleName: string) => void;
   onShopCategory: (category: Exclude<ShopCategory, 'All'>, styleTag: string) => void;
   onNotify: (message: string, tone?: 'emerald' | 'amber' | 'cobalt' | 'obsidian') => void;
 }
 
 type CareTab = 'daily' | 'night' | 'wash';
+const FACE_SHAPES: FaceShape[] = ['Oval', 'Round', 'Square', 'Diamond', 'Heart', 'Oblong'];
 
 interface ImageSlotState {
   compressed: CompressedImageResult;
@@ -53,24 +99,60 @@ interface ImageSlotState {
 
 export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
   gender,
+  locations,
+  userLocation,
+  onChangeLocation,
   savedTryOn,
   onSaveTryOn,
+  savedLooks,
+  onToggleSaveLook,
+  reminders,
+  onAddReminder,
   onBookLook,
+  onBookStyleHere,
   onShopCategory,
   onNotify,
 }) => {
   const [selfieSlot, setSelfieSlot] = useState<ImageSlotState | null>(null);
   const [referenceSlot, setReferenceSlot] = useState<ImageSlotState | null>(null);
+  const [manualFaceOverride, setManualFaceOverride] = useState<FaceShape | 'auto'>('auto');
 
   const [isCameraOpen, setIsCameraOpen] = useState(false);
-  const [progressStage, setProgressStage] = useState<string | null>(null);
+  const [consentAction, setConsentAction] = useState<'camera' | 'upload' | null>(null);
+  const [hasConsented, setHasConsented] = useState(false);
+
+  const [isPreviewLoading, setIsPreviewLoading] = useState(false);
+  const [isCareLoading, setIsCareLoading] = useState(false);
   const [inputError, setInputError] = useState<string | null>(null);
   const [activeCareTab, setActiveCareTab] = useState<CareTab>('daily');
+  const [activeReceipt, setActiveReceipt] = useState<BarberReceiptPayload | null>(null);
+  const [isAskFriendOpen, setIsAskFriendOpen] = useState(false);
 
   const selfieInputRef = useRef<HTMLInputElement>(null);
   const refInputRef = useRef<HTMLInputElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const previewAbortRef = useRef<AbortController | null>(null);
+  const careAbortRef = useRef<AbortController | null>(null);
+  const runIdRef = useRef(0);
+
+  const cancelPreviewOnly = () => {
+    if (previewAbortRef.current) {
+      previewAbortRef.current.abort();
+      previewAbortRef.current = null;
+    }
+    setIsPreviewLoading(false);
+  };
+
+  const cancelInFlight = () => {
+    runIdRef.current += 1;
+    cancelPreviewOnly();
+    if (careAbortRef.current) {
+      careAbortRef.current.abort();
+      careAbortRef.current = null;
+    }
+    setIsCareLoading(false);
+  };
 
   const stopCameraStream = () => {
     if (streamRef.current) {
@@ -84,20 +166,19 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
 
   useEffect(() => {
     return () => {
+      cancelInFlight();
       stopCameraStream();
     };
   }, []);
 
-  const handleOpenCamera = async () => {
+  const openCameraInternal = async () => {
     setInputError(null);
     if (
       typeof navigator === 'undefined' ||
       !navigator.mediaDevices ||
       !navigator.mediaDevices.getUserMedia
     ) {
-      setInputError(
-        'Live camera is not supported in this browser. Please upload a selfie photo instead.'
-      );
+      setInputError('Live camera is unavailable in this browser. Upload a selfie instead.');
       return;
     }
 
@@ -122,30 +203,47 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
         (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError');
       setInputError(
         isDenied
-          ? 'Camera access was denied. Enable camera permission in your browser settings or upload a selfie.'
-          : 'No camera device was detected. Upload a selfie photo or use a sample photo.'
+          ? 'Camera access is turned off. Enable permission in browser settings or upload a selfie.'
+          : 'No camera detected. Upload a selfie or tap Use Sample.'
       );
       setIsCameraOpen(false);
     }
   };
 
+  const requestCamera = () => {
+    if (hasConsented) void openCameraInternal();
+    else setConsentAction('camera');
+  };
+
+  const requestUpload = () => {
+    if (hasConsented) selfieInputRef.current?.click();
+    else setConsentAction('upload');
+  };
+
+  const confirmConsent = () => {
+    const action = consentAction;
+    setHasConsented(true);
+    setConsentAction(null);
+    if (action === 'camera') void openCameraInternal();
+    else if (action === 'upload') selfieInputRef.current?.click();
+  };
+
   const handleCaptureSelfie = () => {
     if (!videoRef.current) return;
     try {
+      cancelInFlight();
       const captured = captureVideoFrameToJpeg(videoRef.current, 1024, 0.86);
       stopCameraStream();
       setIsCameraOpen(false);
       setSelfieSlot({
         compressed: captured,
-        label: 'Live Selfie Capture',
+        label: 'Live selfie',
         mapFilterTag: '',
       });
-    } catch (err: unknown) {
+    } catch {
       stopCameraStream();
       setIsCameraOpen(false);
-      setInputError(
-        err instanceof Error ? err.message : 'Failed to capture camera frame.'
-      );
+      setInputError('Could not capture photo. Please try again.');
     }
   };
 
@@ -154,12 +252,12 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
     e.target.value = '';
     if (!file) return;
 
-    const validTypes = ['image/jpeg', 'image/png', 'image/webp'];
-    if (!validTypes.includes(file.type)) {
-      setInputError('Please upload a JPG, PNG, or WebP portrait for Your Photo.');
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+      setInputError('Please upload a JPG, PNG, or WebP portrait.');
       return;
     }
 
+    cancelInFlight();
     stopCameraStream();
     setIsCameraOpen(false);
     setInputError(null);
@@ -171,16 +269,13 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
         label: file.name,
         mapFilterTag: '',
       });
-    } catch (err: unknown) {
-      setInputError(
-        err instanceof Error
-          ? err.message
-          : 'Could not read your selfie photo. Please try another file.'
-      );
+    } catch {
+      setInputError('Could not read your portrait photo. Please try another file.');
     }
   };
 
   const handleUseSampleSelfie = async () => {
+    cancelInFlight();
     setInputError(null);
     stopCameraStream();
     setIsCameraOpen(false);
@@ -189,7 +284,7 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
       const compressed = await fetchUrlToCompressedJpeg(sample.image, 1024, 0.85);
       setSelfieSlot({
         compressed,
-        label: `Sample · ${sample.label}`,
+        label: `Sample · ${sample.label.replace(/\s*Face$/i, '')}`,
         mapFilterTag: '',
       });
     } catch {
@@ -202,33 +297,28 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
     e.target.value = '';
     if (!file) return;
 
-    const validTypes = ['image/jpeg', 'image/png', 'image/webp'];
-    if (!validTypes.includes(file.type)) {
-      setInputError('Please upload a JPG, PNG, or WebP image for the Style Reference Photo.');
+    if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+      setInputError('Please upload a JPG, PNG, or WebP style reference image.');
       return;
     }
 
+    cancelInFlight();
     setInputError(null);
     try {
       const compressed = await compressFileToJpeg(file, 1024, 0.85);
       setReferenceSlot({
         compressed,
-        label: 'Custom Style Reference',
+        label: 'Custom style reference',
         mapFilterTag:
-          gender === 'women'
-            ? 'Waist-Length Boho Knotless'
-            : 'Low Taper Fade + Sponge Curls',
+          gender === 'women' ? 'Waist-Length Boho Knotless' : 'Low Taper Fade + Sponge Curls',
       });
-    } catch (err: unknown) {
-      setInputError(
-        err instanceof Error
-          ? err.message
-          : 'Could not read the style reference image.'
-      );
+    } catch {
+      setInputError('Could not read the style reference image.');
     }
   };
 
   const handleSelectPreset = async (preset: StylePresetItem) => {
+    cancelInFlight();
     setInputError(null);
     try {
       const compressed = await fetchUrlToCompressedJpeg(preset.image, 1024, 0.85);
@@ -239,132 +329,268 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
         mapFilterTag: preset.mapFilterTag,
       });
     } catch {
-      setInputError(`Could not load preset "${preset.name}". Try again.`);
+      setInputError(`Could not load "${preset.name}". Try again.`);
     }
   };
 
-  const handleRunTryOn = async () => {
-    if (!selfieSlot || !referenceSlot) {
-      setInputError('Please add both Your Photo and a Style Reference Photo before generating.');
-      return;
-    }
+  const requestPreviewOnly = async (
+    currentRunId: number,
+    selfie: ImageSlotState,
+    ref: ImageSlotState,
+    baseRecord: SavedTryOnResult,
+    latestStateRef: { current: SavedTryOnResult }
+  ) => {
+    const controller = new AbortController();
+    previewAbortRef.current = controller;
+    setIsPreviewLoading(true);
+    const timeoutId = window.setTimeout(() => controller.abort(), 55000);
 
-    setInputError(null);
-    setProgressStage('Applying style to your photo...');
-
-    const tryOnBody = JSON.stringify({
-      selfieBase64: selfieSlot.compressed.base64,
-      selfieMimeType: selfieSlot.compressed.mimeType,
-      referenceBase64: referenceSlot.compressed.base64,
-      referenceMimeType: referenceSlot.compressed.mimeType,
-      gender,
-    });
-
-    const careBody = JSON.stringify({
-      selfieBase64: selfieSlot.compressed.base64,
-      selfieMimeType: selfieSlot.compressed.mimeType,
-      referenceBase64: referenceSlot.compressed.base64,
-      referenceMimeType: referenceSlot.compressed.mimeType,
-      gender,
-      styleName: referenceSlot.label,
-    });
-
-    // Stage 1: Nano Banana 3 visual hairstyle transfer
-    let afterDataUrl: string | null = null;
-    let tryOnError: string | null = null;
-
-    const tryOnController = new AbortController();
-    const tryOnTimeout = window.setTimeout(() => tryOnController.abort(), 58000);
     try {
-      const res = await fetch('/api/virtual-tryon', {
+      const res = await apiFetch('/api/virtual-tryon', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: tryOnController.signal,
-        body: tryOnBody,
+        signal: controller.signal,
+        body: JSON.stringify({
+          selfieBase64: selfie.compressed.base64,
+          selfieMimeType: selfie.compressed.mimeType,
+          referenceBase64: ref.compressed.base64,
+          referenceMimeType: ref.compressed.mimeType,
+          gender,
+        }),
       });
-      const json = (await res.json()) as { previewDataUrl?: string; error?: string };
-      if (!res.ok || !json.previewDataUrl) {
-        tryOnError =
-          json.error || 'Could not render virtual hairstyle preview from these images.';
-      } else {
-        afterDataUrl = json.previewDataUrl;
-      }
-    } catch (err: unknown) {
-      const isAbort = err instanceof DOMException && err.name === 'AbortError';
-      tryOnError = isAbort
-        ? 'Visual preview rendering timed out. Tap Try Again to retry.'
-        : 'Unable to reach virtual try-on service right now.';
-    } finally {
-      window.clearTimeout(tryOnTimeout);
-    }
-
-    // Stage 2: Custom Nigerian Style Fit & Hair Care Guide
-    setProgressStage('Writing your custom hair care guide...');
-    let fitAndCare: StyleFitAndCareResponse | null = null;
-    let fitError: string | null = null;
-
-    const fitController = new AbortController();
-    const fitTimeout = window.setTimeout(() => fitController.abort(), 35000);
-    try {
-      const res = await fetch('/api/style-fit-and-care', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: fitController.signal,
-        body: careBody,
-      });
-      const json = (await res.json()) as Partial<StyleFitAndCareResponse> & {
+      const json = (await res.json()) as {
+        previewDataUrl?: string;
+        code?: string;
         error?: string;
       };
-      if (!res.ok || !json.hairCareRoutine || !Array.isArray(json.recommendedProducts)) {
-        fitError =
-          json.error || 'Could not evaluate style match and care routine from these images.';
+
+      if (runIdRef.current !== currentRunId) return;
+
+      if (!res.ok || !json.previewDataUrl) {
+        const reason: 'quota' | 'network' | 'invalid' =
+          json.code === 'PREVIEW_CAPACITY_UNAVAILABLE'
+            ? 'quota'
+            : json.code === 'INVALID_IMAGES'
+            ? 'invalid'
+            : 'network';
+        trackEvent('tryon_preview_unavailable', undefined, { reason });
+        const next: SavedTryOnResult = {
+          ...latestStateRef.current,
+          afterDataUrl: null,
+          tryOnUnavailableReason: reason,
+          tryOnError: sanitizeConsumerMessage(
+            json.error || '',
+            'Visual photo preview is temporarily unavailable. Your style match and care guide are ready below.'
+          ),
+        };
+        latestStateRef.current = next;
+        onSaveTryOn(next);
       } else {
-        fitAndCare = json as StyleFitAndCareResponse;
+        const next: SavedTryOnResult = {
+          ...latestStateRef.current,
+          afterDataUrl: json.previewDataUrl,
+          tryOnError: null,
+          tryOnUnavailableReason: null,
+        };
+        latestStateRef.current = next;
+        onSaveTryOn(next);
       }
     } catch (err: unknown) {
+      if (runIdRef.current !== currentRunId) return;
       const isAbort = err instanceof DOMException && err.name === 'AbortError';
-      fitError = isAbort
-        ? 'Style care evaluation timed out. Please try again.'
-        : 'Unable to reach style care advisor right now.';
+      if (isAbort && !baseRecord.createdAtIso) return;
+      trackEvent('tryon_preview_unavailable', undefined, { reason: 'network' });
+      const next: SavedTryOnResult = {
+        ...latestStateRef.current,
+        afterDataUrl: null,
+        tryOnUnavailableReason: 'network',
+        tryOnError:
+          'Visual photo preview could not load right now. Your style match and care guide remain available below.',
+      };
+      latestStateRef.current = next;
+      onSaveTryOn(next);
     } finally {
-      window.clearTimeout(fitTimeout);
+      window.clearTimeout(timeoutId);
+      if (previewAbortRef.current === controller) {
+        previewAbortRef.current = null;
+      }
+      if (runIdRef.current === currentRunId) {
+        setIsPreviewLoading(false);
+      }
     }
+  };
 
-    setProgressStage(null);
-
-    if (!afterDataUrl && !fitAndCare) {
-      setInputError(
-        fitError ||
-          tryOnError ||
-          'We could not process those photos. Upload clearer front-facing images and try again.'
-      );
+  // Decoupled execution: Style Fit, 2 Bonus Face-Shape Styles & Care Guide render immediately
+  const handleRunTryOn = () => {
+    if (!selfieSlot || !referenceSlot) {
+      setInputError('Add both your photo and a style reference before continuing.');
       return;
     }
 
-    onSaveTryOn({
+    cancelInFlight();
+    const currentRunId = runIdRef.current;
+    setInputError(null);
+    setActiveCareTab('daily');
+    trackEvent('tryon_started', undefined, { gender, style: referenceSlot.label });
+
+    const seedResult: SavedTryOnResult = {
       beforeDataUrl: selfieSlot.compressed.dataUrl,
-      afterDataUrl,
-      tryOnError,
+      afterDataUrl: null,
+      tryOnError: null,
+      tryOnUnavailableReason: null,
       referenceLabel: referenceSlot.label,
       referenceMapTag: referenceSlot.mapFilterTag,
       gender,
-      fitAndCare,
-      fitError,
+      fitAndCare: null,
+      fitError: null,
       createdAtIso: new Date().toISOString(),
-    });
-    setActiveCareTab('daily');
+      activeStyleId: 'target',
+      bonusStyles: [],
+    };
 
-    if (fitAndCare && afterDataUrl) {
-      onNotify(
-        `${referenceSlot.label} preview ready · ${fitAndCare.matchScore}/100 match`,
-        'emerald'
-      );
-    } else if (fitAndCare) {
-      onNotify(
-        `Custom hair care guide ready · ${fitAndCare.matchScore}/100 match`,
-        'amber'
-      );
-    }
+    const latestStateRef = { current: seedResult };
+    onSaveTryOn(seedResult);
+
+    // 1. Kick off fast-fail preview request independently
+    void requestPreviewOnly(currentRunId, selfieSlot, referenceSlot, seedResult, latestStateRef);
+
+    // 2. Kick off Style Fit + Face-Shape Detection + 2 Bonus Styles independently
+    const careController = new AbortController();
+    careAbortRef.current = careController;
+    setIsCareLoading(true);
+    const careTimeoutId = window.setTimeout(() => careController.abort(), 35000);
+
+    const overrideShape = manualFaceOverride === 'auto' ? undefined : manualFaceOverride;
+
+    void apiFetch('/api/style-fit-and-care', {
+      method: 'POST',
+      signal: careController.signal,
+      body: JSON.stringify({
+        selfieBase64: selfieSlot.compressed.base64,
+        selfieMimeType: selfieSlot.compressed.mimeType,
+        referenceBase64: referenceSlot.compressed.base64,
+        referenceMimeType: referenceSlot.compressed.mimeType,
+        gender,
+        styleName: referenceSlot.label,
+        manualFaceShapeOverride: overrideShape,
+      }),
+    })
+      .then(async (res) => {
+        const json = (await res.json()) as Partial<StyleFitAndCareResponse> & {
+          error?: string;
+        };
+        if (runIdRef.current !== currentRunId) return;
+
+        if (!res.ok || !json.hairCareRoutine || !Array.isArray(json.recommendedProducts)) {
+          // Graceful manual fallback keeps 2 bonus styles and care guide usable even when vision is busy/offline
+          const fallbackShape: FaceShape =
+            overrideShape ?? SAMPLE_FACE_ASSETS[gender].faceShape;
+          const fallbackBonus = buildBonusFaceShapeStyles(
+            fallbackShape,
+            gender,
+            referenceSlot.mapFilterTag || referenceSlot.label,
+            'manual'
+          );
+          const next: SavedTryOnResult = {
+            ...latestStateRef.current,
+            fitAndCare: null,
+            fitError: sanitizeConsumerMessage(
+              json.error || '',
+              'Live photo fit analysis is temporarily busy. Showing face-shape-matched options below.'
+            ),
+            detectedFaceShape: fallbackShape,
+            faceShapeSource: 'manual',
+            bonusStyles: fallbackBonus,
+            activeStyleId: fallbackBonus[0]?.id ?? 'target',
+          };
+          latestStateRef.current = next;
+          onSaveTryOn(next);
+          return;
+        }
+
+        const fit = json as StyleFitAndCareResponse;
+        const resolvedShape: FaceShape =
+          fit.detectedFaceShape ?? overrideShape ?? SAMPLE_FACE_ASSETS[gender].faceShape;
+        const resolvedSource: 'gemini' | 'manual' =
+          overrideShape ? 'manual' : fit.faceShapeSource ?? 'gemini';
+        const bonusList =
+          Array.isArray(fit.bonusStyles) && fit.bonusStyles.length >= 2
+            ? fit.bonusStyles.slice(0, 2)
+            : buildBonusFaceShapeStyles(
+                resolvedShape,
+                gender,
+                referenceSlot.mapFilterTag || referenceSlot.label,
+                resolvedSource
+              );
+
+        const next: SavedTryOnResult = {
+          ...latestStateRef.current,
+          fitAndCare: fit,
+          fitError: null,
+          detectedFaceShape: resolvedShape,
+          faceConfidence: resolvedSource === 'gemini' ? fit.faceConfidence : undefined,
+          faceShapeSource: resolvedSource,
+          bonusStyles: bonusList,
+          activeStyleId: 'target',
+        };
+        latestStateRef.current = next;
+        onSaveTryOn(next);
+        trackEvent('tryon_guide_ready', fit.matchScore, { verdict: fit.verdict });
+        onNotify(`Style guide + 2 bonus ${resolvedShape} matches ready`, 'emerald');
+      })
+      .catch((err: unknown) => {
+        if (runIdRef.current !== currentRunId) return;
+        const isAbort = err instanceof DOMException && err.name === 'AbortError';
+        const fallbackShape: FaceShape =
+          overrideShape ?? SAMPLE_FACE_ASSETS[gender].faceShape;
+        const fallbackBonus = buildBonusFaceShapeStyles(
+          fallbackShape,
+          gender,
+          referenceSlot.mapFilterTag || referenceSlot.label,
+          'manual'
+        );
+        const next: SavedTryOnResult = {
+          ...latestStateRef.current,
+          fitAndCare: null,
+          fitError: isAbort
+            ? 'Style guide took too long. Showing manual face-shape matches below.'
+            : 'Unable to reach live style advisor. Showing manual face-shape matches below.',
+          detectedFaceShape: fallbackShape,
+          faceShapeSource: 'manual',
+          bonusStyles: fallbackBonus,
+          activeStyleId: fallbackBonus[0]?.id ?? 'target',
+        };
+        latestStateRef.current = next;
+        onSaveTryOn(next);
+      })
+      .finally(() => {
+        window.clearTimeout(careTimeoutId);
+        if (careAbortRef.current === careController) {
+          careAbortRef.current = null;
+        }
+        if (runIdRef.current === currentRunId) {
+          setIsCareLoading(false);
+        }
+      });
+  };
+
+  // Switch cleanly between target style and the 2 bonus styles with zero scroll reset or duplicate API calls
+  const handleSelectStyleCard = (styleId: string) => {
+    if (!savedTryOn || savedTryOn.activeStyleId === styleId) return;
+    // Cancel any stale mid-flight preview request when switching to a bonus look
+    cancelPreviewOnly();
+    setActiveCareTab('daily');
+    onSaveTryOn({
+      ...savedTryOn,
+      activeStyleId: styleId,
+    });
+  };
+
+  const handleRetryPreview = () => {
+    if (!selfieSlot || !referenceSlot || !savedTryOn) return;
+    const currentRunId = ++runIdRef.current;
+    const latestStateRef = { current: { ...savedTryOn, tryOnError: null } };
+    onSaveTryOn(latestStateRef.current);
+    void requestPreviewOnly(currentRunId, selfieSlot, referenceSlot, savedTryOn, latestStateRef);
   };
 
   const handleDownloadPreview = () => {
@@ -377,35 +603,84 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
-    onNotify('Try-on preview downloaded', 'emerald');
+    onNotify('Preview saved', 'emerald');
   };
 
   const handleResetTryOn = () => {
+    cancelInFlight();
     onSaveTryOn(null);
     setInputError(null);
-    setProgressStage(null);
   };
 
-  const isGenerating = progressStage !== null;
+  // Build unified 3-style option list (Target + 2 Face-Shape Bonus Styles)
+  const styleOptions = useMemo<BonusStyleOption[]>(() => {
+    if (!savedTryOn) return [];
+    const shape = savedTryOn.detectedFaceShape ?? SAMPLE_FACE_ASSETS[savedTryOn.gender].faceShape;
+    const source = savedTryOn.faceShapeSource ?? 'manual';
+    const list: BonusStyleOption[] = [];
+
+    if (savedTryOn.fitAndCare) {
+      list.push({
+        id: 'target',
+        isTarget: true,
+        name: savedTryOn.referenceLabel,
+        mapFilterTag: savedTryOn.referenceMapTag,
+        shopCategory:
+          savedTryOn.fitAndCare.recommendedProducts[0]?.shopCategory ??
+          (savedTryOn.gender === 'women' ? 'Braids & Attachments' : "Men's Fade & Beard Gear"),
+        whyItFits: savedTryOn.fitAndCare.whyAndSuggestions,
+        faceShapeSource: source,
+        fitAndCare: savedTryOn.fitAndCare,
+      });
+    }
+
+    const bonus =
+      savedTryOn.bonusStyles && savedTryOn.bonusStyles.length > 0
+        ? savedTryOn.bonusStyles
+        : savedTryOn.fitAndCare
+        ? buildBonusFaceShapeStyles(shape, savedTryOn.gender, savedTryOn.referenceMapTag, source)
+        : [];
+
+    list.push(...bonus);
+    return list;
+  }, [savedTryOn]);
+
+  const activeStyleOption = useMemo(() => {
+    if (styleOptions.length === 0) return null;
+    const id = savedTryOn?.activeStyleId ?? styleOptions[0].id;
+    return styleOptions.find((item) => item.id === id) ?? styleOptions[0];
+  }, [styleOptions, savedTryOn?.activeStyleId]);
+
+  const rankedSalonsForActive = useMemo(() => {
+    if (!activeStyleOption) return [];
+    return rankSalonsForStyle(
+      locations,
+      activeStyleOption.mapFilterTag || activeStyleOption.name,
+      userLocation,
+      2
+    );
+  }, [locations, activeStyleOption, userLocation]);
+
+  const isRunning = isPreviewLoading || isCareLoading;
 
   return (
     <div className="space-y-6">
-      {/* Dual Image Input Card */}
-      <div className="rounded-xl border border-[#E4E4E7] bg-white p-5 sm:p-6">
-        <div className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-[#E4E4E7]">
+      {/* Dual Input Card */}
+      <div className="rounded-2xl border border-[#E4E4E7] bg-white p-5 sm:p-6">
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-[#F4F4F5]">
           <div>
-            <h2 className="text-base font-semibold text-[#09090B]">
-              1. Upload Your Photo &amp; Target Hairstyle
+            <h2 className="text-sm font-semibold text-[#09090B]">
+              Choose your portrait &amp; target style
             </h2>
             <p className="mt-0.5 text-xs text-[#71717A]">
-              Side-by-side virtual hair transfer and custom Abuja stylist briefing.
+              Get stylist notes, 2 bonus face-shape matches, and a humidity-ready care guide.
             </p>
           </div>
           {savedTryOn && (
             <button
               type="button"
               onClick={handleResetTryOn}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] px-3 py-1.5 text-xs font-medium text-[#09090B] hover:bg-[#F4F4F5]"
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-[#E4E4E7] bg-white px-3 py-1.5 text-xs font-medium text-[#09090B] hover:bg-[#FAFAFA]"
             >
               <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
               New Try-On
@@ -413,26 +688,23 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
           )}
         </div>
 
-        {/* Side-by-side Dropzones on Desktop, Stacked on Mobile */}
-        <div className="mt-5 grid grid-cols-1 gap-6 lg:grid-cols-2">
-          {/* BOX A: YOUR PHOTO */}
-          <div className="flex flex-col rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] p-4 sm:p-5">
+        <div className="mt-5 grid grid-cols-1 gap-5 lg:grid-cols-2">
+          {/* Your Photo */}
+          <div className="flex flex-col space-y-3">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-semibold uppercase tracking-wide text-[#09090B]">
-                Box A · Your Photo
-              </span>
+              <span className="text-xs font-semibold text-[#09090B]">Your photo</span>
               <button
                 type="button"
                 onClick={handleUseSampleSelfie}
-                disabled={isGenerating}
-                className="inline-flex items-center gap-1 text-xs font-medium text-[#71717A] hover:text-[#09090B] disabled:opacity-50"
+                disabled={isRunning}
+                className="inline-flex min-h-[34px] items-center gap-1 text-xs font-medium text-[#71717A] hover:text-[#09090B] disabled:opacity-50"
               >
                 <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
                 Use Sample
               </button>
             </div>
 
-            <div className="mt-3 relative overflow-hidden rounded-lg border border-[#E4E4E7] bg-white aspect-[4/3]">
+            <div className="relative overflow-hidden rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] aspect-[4/3]">
               {isCameraOpen ? (
                 <>
                   <video
@@ -443,23 +715,6 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
                     aria-label="Live camera preview for try-on"
                     className="h-full w-full object-cover -scale-x-100"
                   />
-                  <svg
-                    aria-hidden="true"
-                    viewBox="0 0 320 240"
-                    className="pointer-events-none absolute inset-0 h-full w-full"
-                  >
-                    <ellipse
-                      cx="160"
-                      cy="115"
-                      rx="58"
-                      ry="82"
-                      fill="none"
-                      stroke="#FFFFFF"
-                      strokeOpacity="0.9"
-                      strokeWidth="2"
-                      strokeDasharray="6 5"
-                    />
-                  </svg>
                   <div className="absolute bottom-3 left-3 right-3 flex items-center justify-between gap-2">
                     <button
                       type="button"
@@ -467,7 +722,7 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
                         stopCameraStream();
                         setIsCameraOpen(false);
                       }}
-                      className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-white/30 bg-[#09090B]/85 px-3 py-1.5 text-xs font-medium text-white"
+                      className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-[#09090B]/85 px-3.5 py-2 text-xs font-medium text-white"
                     >
                       <X className="h-3.5 w-3.5" aria-hidden="true" />
                       Cancel
@@ -475,10 +730,10 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
                     <button
                       type="button"
                       onClick={handleCaptureSelfie}
-                      className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg bg-white px-4 py-1.5 text-xs font-semibold text-[#09090B] shadow-md"
+                      className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-white px-4 py-2 text-xs font-semibold text-[#09090B] shadow-md"
                     >
                       <Camera className="h-4 w-4" aria-hidden="true" />
-                      Capture Selfie
+                      Capture
                     </button>
                   </div>
                 </>
@@ -486,124 +741,154 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
                 <>
                   <img
                     src={selfieSlot.compressed.dataUrl}
-                    alt="Selected user portrait"
-                    className="h-full w-full bg-[#F4F4F5] object-contain"
+                    alt="Selected portrait"
+                    className="h-full w-full bg-[#F4F4F5] object-cover object-top"
                   />
-                  <div className="absolute bottom-2.5 left-2.5 right-2.5 flex items-center justify-between gap-2 rounded-lg bg-[#09090B]/85 px-3 py-1.5 text-xs text-white backdrop-blur-sm">
+                  <div className="absolute bottom-2.5 left-2.5 right-2.5 flex items-center justify-between gap-2 rounded-lg bg-[#09090B]/80 px-3 py-1.5 text-xs text-white backdrop-blur-sm">
                     <span className="truncate font-medium">{selfieSlot.label}</span>
-                    <span className="text-[#059669] font-medium shrink-0">Ready</span>
+                    <span className="text-[#34D399] font-medium shrink-0">Ready</span>
                   </div>
                 </>
               ) : (
                 <div className="flex h-full w-full flex-col items-center justify-center p-5 text-center">
-                  <Camera className="h-7 w-7 text-[#71717A]" aria-hidden="true" />
+                  <Camera className="h-6 w-6 text-[#71717A]" aria-hidden="true" />
                   <p className="mt-2 text-sm font-medium text-[#09090B]">
-                    Add a front-facing selfie
+                    Add a front-facing photo
                   </p>
                   <p className="mt-1 text-xs text-[#71717A]">
-                    Good daylight helps keep your facial features and skin tone natural.
+                    Even daylight keeps skin tone and hairline clear.
                   </p>
                 </div>
               )}
             </div>
 
-            <div className="mt-3 grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-2 gap-2">
               <button
                 type="button"
-                onClick={handleOpenCamera}
-                disabled={isGenerating}
-                className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg bg-[#09090B] px-3 py-2 text-xs font-medium text-white hover:bg-[#27272A] disabled:opacity-50 whitespace-nowrap"
+                onClick={requestCamera}
+                disabled={isRunning}
+                className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl bg-[#09090B] px-3 py-2 text-xs font-medium text-white hover:bg-[#27272A] disabled:opacity-50 whitespace-nowrap"
               >
-                <Camera className="h-3.5 w-3.5" aria-hidden="true" />
-                Take Photo
+                <Camera className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>Take Photo</span>
               </button>
 
-              <div>
-                <input
-                  ref={selfieInputRef}
-                  type="file"
-                  accept="image/jpeg,image/png,image/webp"
-                  onChange={handleSelfieUpload}
-                  disabled={isGenerating}
-                  className="sr-only"
-                  id="tryon-selfie-upload"
-                />
-                <label
-                  htmlFor="tryon-selfie-upload"
-                  className={`flex min-h-[44px] w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-[#E4E4E7] bg-white px-3 py-2 text-xs font-medium text-[#09090B] hover:bg-[#F4F4F5] whitespace-nowrap ${
-                    isGenerating ? 'pointer-events-none opacity-50' : ''
-                  }`}
-                >
-                  <Upload className="h-3.5 w-3.5 text-[#71717A]" aria-hidden="true" />
-                  Upload Selfie
-                </label>
-              </div>
+              <input
+                ref={selfieInputRef}
+                type="file"
+                accept="image/jpeg,image/png,image/webp"
+                onChange={handleSelfieUpload}
+                disabled={isRunning}
+                className="sr-only"
+                id="tryon-selfie-upload"
+              />
+              <button
+                type="button"
+                onClick={requestUpload}
+                disabled={isRunning}
+                className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border border-[#E4E4E7] bg-white px-3 py-2 text-xs font-medium text-[#09090B] hover:bg-[#F4F4F5] disabled:opacity-50 whitespace-nowrap"
+              >
+                <Upload className="h-3.5 w-3.5 shrink-0 text-[#71717A]" aria-hidden="true" />
+                <span>Upload Selfie</span>
+              </button>
             </div>
 
-            <p className="mt-2 text-[11px] text-[#71717A]">
-              Photos are analyzed instantly and never stored on our servers.
+            <p className="text-[11px] text-[#71717A]">
+              Analyzed instantly, never stored. EXIF stripped on-device.
             </p>
+
+            {consentAction && (
+              <div
+                role="dialog"
+                aria-label="Photo privacy consent"
+                className="rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] p-3.5 space-y-2.5"
+              >
+                <div className="flex items-start gap-2 text-xs">
+                  <ShieldCheck className="h-4 w-4 text-[#059669] shrink-0 mt-0.5" aria-hidden="true" />
+                  <p className="text-[#71717A] leading-relaxed">
+                    Location and camera metadata are removed on your device before analysis. Photos
+                    are never saved on our servers.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={confirmConsent}
+                    className="min-h-[40px] flex-1 rounded-lg bg-[#09090B] px-3 py-1.5 text-xs font-medium text-white"
+                  >
+                    Agree &amp; Continue
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConsentAction(null)}
+                    className="min-h-[40px] rounded-lg border border-[#E4E4E7] bg-white px-3 py-1.5 text-xs font-medium text-[#71717A]"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
-          {/* BOX B: STYLE REFERENCE PHOTO */}
-          <div className="flex flex-col rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] p-4 sm:p-5">
+          {/* Style Reference */}
+          <div className="flex flex-col space-y-3">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-semibold uppercase tracking-wide text-[#09090B]">
-                Box B · Style Reference Photo
-              </span>
+              <span className="text-xs font-semibold text-[#09090B]">Style reference</span>
               <div>
                 <input
                   ref={refInputRef}
                   type="file"
                   accept="image/jpeg,image/png,image/webp"
                   onChange={handleReferenceUpload}
-                  disabled={isGenerating}
+                  disabled={isRunning}
                   className="sr-only"
                   id="tryon-reference-upload"
                 />
                 <label
                   htmlFor="tryon-reference-upload"
-                  className={`inline-flex cursor-pointer items-center gap-1.5 text-xs font-medium text-[#09090B] hover:text-[#71717A] ${
-                    isGenerating ? 'pointer-events-none opacity-50' : ''
+                  className={`inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-[#09090B] hover:text-[#71717A] whitespace-nowrap ${
+                    isRunning ? 'pointer-events-none opacity-50' : ''
                   }`}
                 >
                   <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-                  Upload Any Style Screenshot
+                  Upload photo
                 </label>
               </div>
             </div>
 
-            {/* Selected Reference Preview OR Dropzone */}
             {referenceSlot && !referenceSlot.presetId ? (
-              <div className="mt-3 relative overflow-hidden rounded-lg border border-[#E4E4E7] bg-white aspect-[4/3]">
+              <div className="relative overflow-hidden rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] aspect-[4/3]">
                 <img
                   src={referenceSlot.compressed.dataUrl}
-                  alt="Custom style reference preview"
+                  alt="Custom style reference"
                   className="h-full w-full object-cover object-top"
                 />
-                <div className="absolute bottom-2.5 left-2.5 right-2.5 flex items-center justify-between gap-2 rounded-lg bg-[#09090B]/85 px-3 py-1.5 text-xs text-white backdrop-blur-sm">
+                <div className="absolute bottom-2.5 left-2.5 right-2.5 flex items-center justify-between gap-2 rounded-lg bg-[#09090B]/80 px-3 py-1.5 text-xs text-white backdrop-blur-sm">
                   <span className="truncate font-medium">{referenceSlot.label}</span>
                   <button
                     type="button"
-                    onClick={() => setReferenceSlot(null)}
-                    className="text-white/80 hover:text-white text-[11px] underline"
+                    onClick={() => {
+                      cancelInFlight();
+                      setReferenceSlot(null);
+                    }}
+                    className="text-white/90 hover:text-white underline text-[11px]"
                   >
                     Change
                   </button>
                 </div>
               </div>
             ) : (
-              <div className="mt-3 grid grid-cols-2 gap-2.5">
+              <div className="grid grid-cols-2 gap-2.5">
                 {STYLE_TRYON_PRESETS.map((preset) => {
                   const selected = referenceSlot?.presetId === preset.id;
                   return (
                     <button
                       key={preset.id}
                       type="button"
-                      onClick={() => handleSelectPreset(preset)}
-                      disabled={isGenerating}
+                      onClick={() => void handleSelectPreset(preset)}
+                      disabled={isRunning}
                       aria-pressed={selected}
-                      className={`group flex flex-col overflow-hidden rounded-lg border text-left transition-colors bg-white ${
+                      className={`group flex flex-col overflow-hidden rounded-xl border text-left transition-colors bg-white ${
                         selected
                           ? 'border-[#09090B] ring-1 ring-[#09090B]'
                           : 'border-[#E4E4E7] hover:border-[#09090B]/40'
@@ -637,116 +922,551 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
           </div>
         </div>
 
-        {/* Action Button & Restrained Progress State */}
-        <div className="mt-5 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between border-t border-[#E4E4E7] pt-5">
-          <div className="text-xs text-[#71717A]">
-            {selfieSlot && referenceSlot ? (
-              <span>
-                Ready: <strong className="text-[#09090B]">{selfieSlot.label}</strong> +{' '}
-                <strong className="text-[#09090B]">{referenceSlot.label}</strong>
-              </span>
-            ) : (
-              <span>Select both Your Photo and a Style Reference Photo to start.</span>
-            )}
+        {/* Optional Face-Shape Override + Run CTA */}
+        <div className="mt-5 flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between border-t border-[#F4F4F5] pt-4">
+          <div className="w-full sm:w-56">
+            <label
+              htmlFor="tryon-face-override"
+              className="block text-[11px] font-medium text-[#71717A] mb-1"
+            >
+              Face shape (for 2 bonus matches)
+            </label>
+            <select
+              id="tryon-face-override"
+              value={manualFaceOverride}
+              onChange={(e) => setManualFaceOverride(e.target.value as FaceShape | 'auto')}
+              className="w-full min-h-[42px] rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] px-3 py-2 text-xs font-medium text-[#09090B] focus:border-[#09090B] focus:bg-white focus:outline-none"
+            >
+              <option value="auto">Auto-detect from photo</option>
+              {FACE_SHAPES.map((shape) => (
+                <option key={shape} value={shape}>
+                  Manual: {shape}
+                </option>
+              ))}
+            </select>
           </div>
 
           <button
             type="button"
             onClick={handleRunTryOn}
-            disabled={isGenerating || !selfieSlot || !referenceSlot}
-            className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg bg-[#09090B] px-5 py-2.5 text-sm font-medium text-white hover:bg-[#27272A] disabled:opacity-45 transition-colors whitespace-nowrap"
+            disabled={!selfieSlot || !referenceSlot}
+            className="inline-flex min-h-[44px] w-full sm:w-auto items-center justify-center gap-2 rounded-xl bg-[#09090B] px-5 py-2.5 text-sm font-medium text-white hover:bg-[#27272A] disabled:opacity-45 transition-colors whitespace-nowrap"
           >
-            <Sparkles className="h-4 w-4" aria-hidden="true" />
-            {isGenerating ? progressStage : 'Try On Style & Build Care Guide'}
+            <Sparkles className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>{isRunning ? 'Analyzing...' : 'Build Style & Care Guide'}</span>
           </button>
         </div>
-
-        {isGenerating && (
-          <div
-            role="status"
-            aria-live="polite"
-            className="mt-4 rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] p-4 space-y-2.5"
-          >
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-semibold text-[#09090B]">{progressStage}</span>
-              <span className="text-[#71717A]">
-                {progressStage?.includes('Applying') ? 'Step 1 of 2' : 'Step 2 of 2'}
-              </span>
-            </div>
-            <div className="h-1 w-full overflow-hidden rounded-full bg-[#E4E4E7]">
-              <div
-                className={`h-full rounded-full bg-[#09090B] transition-all duration-500 ${
-                  progressStage?.includes('Applying') ? 'w-1/2 animate-pulse' : 'w-5/6 animate-pulse'
-                }`}
-              />
-            </div>
-          </div>
-        )}
 
         {inputError && (
           <div
             role="alert"
-            className="mt-4 rounded-lg border border-[#DC2626]/30 bg-[#DC2626]/5 p-3.5 text-xs"
+            className="mt-4 rounded-xl border border-[#DC2626]/25 bg-[#DC2626]/5 p-3.5 text-xs"
           >
             <div className="flex items-start gap-2 text-[#DC2626]">
               <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
               <p className="font-medium leading-relaxed">{inputError}</p>
             </div>
-            <div className="mt-2.5 flex flex-wrap gap-2">
-              <button
-                type="button"
-                onClick={handleRunTryOn}
-                className="min-h-[34px] rounded-md bg-[#09090B] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#27272A]"
-              >
-                Try Again
-              </button>
-            </div>
           </div>
         )}
       </div>
 
-      {/* Try-On & Custom Care Result Workspace */}
+      {/* Results Area */}
       {savedTryOn && (
-        <div className="space-y-6">
-          {/* TOP: Before / After Preview Slider + Download & WhatsApp Share */}
-          <div className="rounded-xl border border-[#E4E4E7] bg-white p-5 sm:p-6">
-            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between pb-4 border-b border-[#E4E4E7]">
+        <div className="space-y-5">
+          {/* Compact Location Bar for Live GPS or Saved Abuja Area */}
+          <LocationContextBar
+            userLocation={userLocation}
+            onChangeLocation={onChangeLocation}
+            compact
+          />
+
+          {/* Swipeable / Tappable 3-Card Deck: Target + 2 Face-Shape-Matched Bonus Styles */}
+          {styleOptions.length > 0 && (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-end justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-semibold text-[#09090B]">
+                    Your 3-pick style deck
+                  </h3>
+                  <p className="mt-0.5 text-[11px] font-medium text-[#71717A] tabular-nums">
+                    {savedTryOn.faceShapeSource === 'gemini' && savedTryOn.faceConfidence
+                      ? `Vision Scan · ${savedTryOn.detectedFaceShape ?? 'Oval'} (${formatPercent(
+                          savedTryOn.faceConfidence
+                        )})`
+                      : `Manual Override · ${savedTryOn.detectedFaceShape ?? 'Oval'}`}
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setIsAskFriendOpen(true)}
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-[#E4E4E7] bg-white px-3 py-1.5 text-xs font-medium text-[#09090B] hover:border-[#09090B] transition-colors whitespace-nowrap"
+                >
+                  <Users className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>Ask a Friend</span>
+                </button>
+              </div>
+
+              <div
+                role="tablist"
+                aria-label="Compare target and bonus styles"
+                className="flex gap-2.5 overflow-x-auto snap-x snap-mandatory pb-1 sm:grid sm:grid-cols-3 sm:overflow-visible"
+              >
+                {styleOptions.map((option, idx) => {
+                  const isActive = activeStyleOption?.id === option.id;
+                  const commitment = assignCommitmentTier(idx, option.isTarget);
+                  const isSaved = savedLooks.some(
+                    (l) => l.name.toLowerCase() === option.name.toLowerCase()
+                  );
+                  const faceShapeVal =
+                    savedTryOn.detectedFaceShape ?? SAMPLE_FACE_ASSETS[savedTryOn.gender].faceShape;
+
+                  return (
+                    <div
+                      key={option.id}
+                      role="tab"
+                      tabIndex={0}
+                      aria-selected={isActive}
+                      onClick={() => handleSelectStyleCard(option.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          handleSelectStyleCard(option.id);
+                        }
+                      }}
+                      className={`snap-start shrink-0 w-[82%] sm:w-auto cursor-pointer flex flex-col justify-between rounded-2xl border p-3.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#09090B] ${
+                        isActive
+                          ? 'border-[#09090B] bg-[#09090B] text-white'
+                          : 'border-[#E4E4E7] bg-white text-[#09090B] hover:border-[#09090B]/40'
+                      }`}
+                    >
+                      <div>
+                        <div className="flex items-center justify-between gap-2 text-[11px]">
+                          <span
+                            className={`font-semibold whitespace-nowrap ${
+                              isActive ? 'text-[#34D399]' : 'text-[#059669]'
+                            }`}
+                          >
+                            {commitment}
+                          </span>
+                          <span
+                            className={`tabular-nums font-semibold shrink-0 ${
+                              isActive ? 'text-white' : 'text-[#09090B]'
+                            }`}
+                          >
+                            {option.fitAndCare.matchScore}/100
+                          </span>
+                        </div>
+                        <p className="mt-1.5 text-sm font-semibold leading-snug">
+                          {option.name}
+                        </p>
+                        <p
+                          className={`mt-0.5 text-[11px] ${
+                            isActive ? 'text-white/70' : 'text-[#71717A]'
+                          }`}
+                        >
+                          {option.isTarget ? 'Target style' : `Bonus 0${idx}`} ·{' '}
+                          {formatSourceBadgeLabel(option.faceShapeSource)}
+                        </p>
+                        <p
+                          className={`mt-1.5 text-[11px] leading-relaxed line-clamp-2 ${
+                            isActive ? 'text-white/80' : 'text-[#71717A]'
+                          }`}
+                        >
+                          {option.whyItFits}
+                        </p>
+                      </div>
+
+                      <div
+                        className={`mt-3 pt-2.5 border-t flex items-center justify-between gap-2 text-[11px] ${
+                          isActive
+                            ? 'border-white/15 text-white/85'
+                            : 'border-[#F4F4F5] text-[#52525B]'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onToggleSaveLook({
+                              id: option.id,
+                              name: option.name,
+                              mapFilterTag: option.mapFilterTag,
+                              shopCategory: option.shopCategory,
+                              estimatedPriceNgn: option.estimatedPriceNgn,
+                              faceShape: faceShapeVal,
+                              faceShapeSource: option.faceShapeSource,
+                              commitmentTier: commitment,
+                              whyItFits: option.whyItFits,
+                              savedAtIso: new Date().toISOString(),
+                            });
+                          }}
+                          aria-pressed={isSaved}
+                          className={`inline-flex min-h-[32px] items-center gap-1 font-medium transition-colors whitespace-nowrap ${
+                            isSaved
+                              ? isActive
+                                ? 'text-[#34D399]'
+                                : 'text-[#059669]'
+                              : isActive
+                              ? 'text-white/80 hover:text-white'
+                              : 'text-[#71717A] hover:text-[#09090B]'
+                          }`}
+                        >
+                          <Bookmark
+                            className="h-3.5 w-3.5"
+                            fill={isSaved ? 'currentColor' : 'none'}
+                            aria-hidden="true"
+                          />
+                          <span>{isSaved ? 'Saved' : 'Save'}</span>
+                        </button>
+
+                        {option.estimatedPriceNgn ? (
+                          <span className="font-semibold tabular-nums">
+                            {formatNaira(option.estimatedPriceNgn)}
+                          </span>
+                        ) : null}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Active Style Fit & Custom Care Guide */}
+          {isCareLoading && !activeStyleOption ? (
+            <div
+              role="status"
+              aria-live="polite"
+              className="grid grid-cols-1 gap-5 lg:grid-cols-12 animate-pulse"
+            >
+              <div className="lg:col-span-6 rounded-2xl border border-[#E4E4E7] bg-white p-5 sm:p-6 space-y-4">
+                <div className="h-3 w-36 rounded bg-[#F4F4F5]" />
+                <div className="h-9 w-24 rounded bg-[#E4E4E7]" />
+                <div className="h-20 w-full rounded-xl bg-[#F4F4F5]" />
+              </div>
+              <div className="lg:col-span-6 rounded-2xl border border-[#E4E4E7] bg-white p-5 sm:p-6 space-y-4">
+                <div className="h-5 w-48 rounded bg-[#E4E4E7]" />
+                <div className="h-10 w-full rounded-xl bg-[#F4F4F5]" />
+                <div className="h-24 w-full rounded-xl bg-[#F4F4F5]" />
+              </div>
+            </div>
+          ) : activeStyleOption ? (
+            <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
+              <div className="lg:col-span-6 rounded-2xl border border-[#E4E4E7] bg-white p-5 sm:p-6 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#F4F4F5] pb-4">
+                  <div>
+                    <p className="text-xs font-medium text-[#71717A]">
+                      {activeStyleOption.isTarget ? 'Target style assessment' : 'Bonus match assessment'}
+                    </p>
+                    <h3 className="mt-0.5 text-base font-semibold text-[#09090B]">
+                      {activeStyleOption.name}
+                    </h3>
+                    <div className="mt-1 flex items-baseline gap-1">
+                      <span className="text-3xl font-bold text-[#09090B] tabular-nums">
+                        {activeStyleOption.fitAndCare.matchScore}
+                      </span>
+                      <span className="text-sm font-medium text-[#71717A] tabular-nums">/100</span>
+                    </div>
+                  </div>
+                  {(() => {
+                    const tone = getVerdictBadgeTone(activeStyleOption.fitAndCare.verdict);
+                    return (
+                      <span className={`text-xs font-semibold ${tone.text}`}>
+                        {activeStyleOption.fitAndCare.verdict}
+                      </span>
+                    );
+                  })()}
+                </div>
+
+                <div>
+                  <p className="text-xs font-semibold text-[#09090B]">What to tell your stylist</p>
+                  <p className="mt-1.5 text-sm leading-relaxed text-[#52525B]">
+                    {activeStyleOption.fitAndCare.whyAndSuggestions}
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const activeIdx = styleOptions.findIndex(
+                        (item) => item.id === activeStyleOption.id
+                      );
+                      setActiveReceipt(
+                        buildBarberReceiptData({
+                          option: activeStyleOption,
+                          commitmentTier: assignCommitmentTier(
+                            Math.max(0, activeIdx),
+                            activeStyleOption.isTarget
+                          ),
+                          faceShape:
+                            savedTryOn.detectedFaceShape ??
+                            SAMPLE_FACE_ASSETS[savedTryOn.gender].faceShape,
+                          gender: savedTryOn.gender,
+                          closestSalon: rankedSalonsForActive[0],
+                        })
+                      );
+                    }}
+                    className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-[#09090B] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#27272A] transition-colors whitespace-nowrap"
+                  >
+                    <ReceiptText className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>Barber Receipt</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onBookLook(activeStyleOption.mapFilterTag)}
+                    className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-[#E4E4E7] bg-white px-3.5 py-2 text-xs font-medium text-[#09090B] hover:border-[#09090B] whitespace-nowrap"
+                  >
+                    <MapPin className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>See on Map</span>
+                  </button>
+                  <a
+                    href={buildTryOnWhatsAppUrl(activeStyleOption.name, activeStyleOption.fitAndCare)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-[#E4E4E7] bg-white px-3.5 py-2 text-xs font-medium text-[#09090B] hover:bg-[#FAFAFA] whitespace-nowrap"
+                  >
+                    <Share2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>Share Brief</span>
+                  </a>
+                </div>
+              </div>
+
+              <div className="lg:col-span-6 rounded-2xl border border-[#E4E4E7] bg-white p-5 sm:p-6 flex flex-col justify-between gap-4">
+                <div>
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-[#F4F4F5]">
+                    <h3 className="text-sm font-semibold text-[#09090B]">
+                      Abuja hair care &amp; grow-out
+                    </h3>
+                    <span className="font-mono text-xs font-medium text-[#059669] tabular-nums">
+                      {activeStyleOption.fitAndCare.hairCareRoutine.expectedLifespan}
+                    </span>
+                  </div>
+
+                  <div
+                    role="tablist"
+                    aria-label="Hair care schedule"
+                    className="mt-4 grid grid-cols-3 gap-1 rounded-xl bg-[#F4F4F5] p-1"
+                  >
+                    {(
+                      [
+                        { id: 'daily', label: 'Daily' },
+                        { id: 'night', label: 'Night' },
+                        { id: 'wash', label: 'Wash' },
+                      ] as Array<{ id: CareTab; label: string }>
+                    ).map((tab) => (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={activeCareTab === tab.id}
+                        onClick={() => setActiveCareTab(tab.id)}
+                        className={`min-h-[38px] rounded-lg px-2 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                          activeCareTab === tab.id
+                            ? 'bg-white text-[#09090B] shadow-sm'
+                            : 'text-[#71717A] hover:text-[#09090B]'
+                        }`}
+                      >
+                        {tab.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="mt-4 min-h-[70px]">
+                    {activeCareTab === 'daily' && (
+                      <p className="text-sm leading-relaxed text-[#52525B]">
+                        {activeStyleOption.fitAndCare.hairCareRoutine.daily}
+                      </p>
+                    )}
+                    {activeCareTab === 'night' && (
+                      <p className="text-sm leading-relaxed text-[#52525B]">
+                        {activeStyleOption.fitAndCare.hairCareRoutine.nighttime}
+                      </p>
+                    )}
+                    {activeCareTab === 'wash' && (
+                      <p className="text-sm leading-relaxed text-[#52525B]">
+                        {activeStyleOption.fitAndCare.hairCareRoutine.washAndRefresh}
+                      </p>
+                    )}
+                  </div>
+
+                  {/* Abuja Weather Grow-Out Checkpoints */}
+                  <div className="mt-4 pt-4 border-t border-[#F4F4F5] space-y-2.5">
+                    <p className="text-xs font-semibold text-[#09090B]">
+                      Grow-out checkpoints
+                    </p>
+                    <div className="divide-y divide-[#F4F4F5]">
+                      {buildGrowOutTimeline(activeStyleOption.name, savedTryOn.gender).map(
+                        (checkpoint) => (
+                          <div key={checkpoint.phase} className="py-2 first:pt-0 last:pb-0">
+                            <div className="flex items-center justify-between gap-2 text-[11px]">
+                              <span className="font-semibold text-[#09090B]">
+                                {checkpoint.phase}
+                              </span>
+                              <span className="text-[#71717A] tabular-nums whitespace-nowrap">
+                                {checkpoint.timingLabel}
+                              </span>
+                            </div>
+                            <p className="mt-0.5 text-xs leading-relaxed text-[#71717A]">
+                              {checkpoint.tip}
+                            </p>
+                          </div>
+                        )
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {/* 1-Tap Touch-Up Reminder Cadence */}
+                {(() => {
+                  const topSalon = rankedSalonsForActive[0];
+                  const cadence = getDefaultTouchUpCadence(
+                    activeStyleOption.name,
+                    savedTryOn.gender
+                  );
+                  const existingReminder = topSalon
+                    ? reminders.find(
+                        (r) =>
+                          r.shopId === topSalon.shop.id &&
+                          r.serviceId === topSalon.matchedServiceId
+                      )
+                    : undefined;
+                  return (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const targetShop = topSalon?.shop ?? locations[0];
+                        const targetServiceId =
+                          topSalon?.matchedServiceId ?? targetShop.services[0].id;
+                        onAddReminder(
+                          computeTouchUpReminder({
+                            styleName: activeStyleOption.name,
+                            shopId: targetShop.id,
+                            shopName: targetShop.name,
+                            serviceId: targetServiceId,
+                            gender: savedTryOn.gender,
+                          })
+                        );
+                      }}
+                      className={`inline-flex min-h-[42px] w-full items-center justify-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
+                        existingReminder
+                          ? 'border-[#059669]/40 bg-[#059669]/5 text-[#059669]'
+                          : 'border-[#E4E4E7] bg-[#FAFAFA] text-[#09090B] hover:border-[#09090B]'
+                      }`}
+                    >
+                      {existingReminder ? (
+                        <>
+                          <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          <span className="tabular-nums">
+                            Reminded · {existingReminder.dueDateLabel}
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          <Bell className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          <span>Remind Me for Touch-Up ({cadence.label})</span>
+                        </>
+                      )}
+                    </button>
+                  );
+                })()}
+              </div>
+            </div>
+          ) : null}
+
+          {savedTryOn.fitError && (
+            <div
+              role="status"
+              className="rounded-xl border border-[#D97706]/35 bg-[#D97706]/5 px-4 py-3 text-xs text-[#92400E]"
+            >
+              {savedTryOn.fitError}
+            </div>
+          )}
+
+          {/* Closest Matching Salons for the Active Style */}
+          {rankedSalonsForActive.length > 0 && activeStyleOption && (
+            <div className="rounded-2xl border border-[#E4E4E7] bg-white p-5 sm:p-6 space-y-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-semibold text-[#09090B]">
+                    Closest studios for {activeStyleOption.name}
+                  </h3>
+                  <p className="mt-0.5 text-xs text-[#71717A]">
+                    Ranked from {userLocation.label}
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                {rankedSalonsForActive.map((match) => (
+                  <div
+                    key={`${activeStyleOption.id}-${match.shop.id}`}
+                    className="rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] p-4 flex flex-col justify-between gap-3"
+                  >
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] tabular-nums">
+                        {match.isSpecialtyMatch && (
+                          <span className="font-semibold text-[#059669]">Specialty match</span>
+                        )}
+                        <span className="text-[#71717A]">
+                          {match.distanceKm.toFixed(1)} km
+                        </span>
+                        <span className="inline-flex items-center gap-0.5 text-[#71717A]">
+                          <Clock className="h-3 w-3" aria-hidden="true" />
+                          {match.travelMin} min
+                        </span>
+                      </div>
+                      <h4 className="text-sm font-semibold text-[#09090B]">{match.shop.name}</h4>
+                      <p className="text-xs text-[#71717A] tabular-nums">
+                        {match.shop.district} · From{' '}
+                        <strong className="text-[#09090B]">
+                          {formatNaira(match.startingPriceNgn)}
+                        </strong>
+                      </p>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onBookStyleHere(
+                          match.shop.id,
+                          match.matchedServiceId,
+                          match.matchedServiceName
+                        )
+                      }
+                      className="inline-flex min-h-[42px] w-full items-center justify-center gap-1.5 rounded-xl bg-[#09090B] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#27272A] transition-colors whitespace-nowrap"
+                    >
+                      Book This Style Here
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Independent Visual Preview Panel */}
+          <div className="rounded-2xl border border-[#E4E4E7] bg-white p-5 sm:p-6">
+            <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-[#F4F4F5]">
               <div>
-                <p className="text-xs font-medium text-[#059669]">
-                  Virtual Hairstyle Transfer · {savedTryOn.referenceLabel}
+                <p className="text-xs font-medium text-[#71717A]">
+                  Visual preview · {savedTryOn.referenceLabel}
                 </p>
-                <h3 className="mt-0.5 text-lg font-semibold text-[#09090B]">
-                  Before &amp; After Preview
+                <h3 className="mt-0.5 text-base font-semibold text-[#09090B]">
+                  Before &amp; After
                 </h3>
               </div>
 
-              <div className="flex flex-wrap items-center gap-2">
-                {savedTryOn.afterDataUrl && (
-                  <button
-                    type="button"
-                    onClick={handleDownloadPreview}
-                    className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] px-3.5 py-2 text-xs font-medium text-[#09090B] hover:bg-[#F4F4F5]"
-                  >
-                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                    Download Preview
-                  </button>
-                )}
-
-                {savedTryOn.fitAndCare && (
-                  <a
-                    href={buildTryOnWhatsAppUrl(
-                      savedTryOn.referenceLabel,
-                      savedTryOn.fitAndCare
-                    )}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg bg-[#09090B] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#27272A]"
-                  >
-                    <Share2 className="h-3.5 w-3.5" aria-hidden="true" />
-                    Share to WhatsApp
-                  </a>
-                )}
-              </div>
+              {savedTryOn.afterDataUrl && (
+                <button
+                  type="button"
+                  onClick={handleDownloadPreview}
+                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-[#E4E4E7] bg-white px-3.5 py-2 text-xs font-medium text-[#09090B] hover:bg-[#FAFAFA]"
+                >
+                  <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                  Download
+                </button>
+              )}
             </div>
 
             <div className="mt-5">
@@ -755,37 +1475,47 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
                   beforeSrc={savedTryOn.beforeDataUrl}
                   afterSrc={savedTryOn.afterDataUrl}
                 />
+              ) : isPreviewLoading ? (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="mx-auto max-w-md aspect-[3/4] rounded-2xl bg-[#F4F4F5] animate-pulse flex flex-col items-center justify-center p-6 text-center gap-2"
+                >
+                  <Sparkles className="h-6 w-6 text-[#A1A1AA]" aria-hidden="true" />
+                  <p className="text-xs font-medium text-[#71717A]">
+                    Checking visual preview availability...
+                  </p>
+                </div>
               ) : (
                 <div className="space-y-4">
-                  {savedTryOn.tryOnError && (
-                    <div
-                      role="alert"
-                      className="rounded-lg border border-[#D97706]/35 bg-[#D97706]/5 p-4 text-xs"
-                    >
-                      <div className="flex items-start gap-2 text-[#D97706]">
-                        <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
-                        <div>
-                          <p className="font-semibold text-[#09090B]">
-                            Visual Preview Unavailable
-                          </p>
-                          <p className="mt-1 text-[#71717A] leading-relaxed">
-                            {savedTryOn.tryOnError}
-                          </p>
-                        </div>
+                  <div
+                    role="status"
+                    className="rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
+                  >
+                    <div className="flex items-start gap-3">
+                      <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-white border border-[#E4E4E7] text-[#52525B]">
+                        <ImageOff className="h-4 w-4" aria-hidden="true" />
                       </div>
-                      <button
-                        type="button"
-                        onClick={handleRunTryOn}
-                        disabled={!selfieSlot || !referenceSlot || isGenerating}
-                        className="mt-3 min-h-[34px] rounded-md bg-[#09090B] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#27272A] disabled:opacity-50"
-                      >
-                        Try Again
-                      </button>
+                      <div>
+                        <p className="text-sm font-semibold text-[#09090B]">Preview Unavailable</p>
+                        <p className="mt-0.5 text-xs leading-relaxed text-[#71717A]">
+                          {savedTryOn.tryOnError ||
+                            'Photo rendering is unavailable right now. Your personalized style match and care guide are ready above.'}
+                        </p>
+                      </div>
                     </div>
-                  )}
+                    <button
+                      type="button"
+                      onClick={handleRetryPreview}
+                      disabled={!selfieSlot || !referenceSlot || isPreviewLoading}
+                      className="inline-flex min-h-[40px] items-center justify-center rounded-xl border border-[#E4E4E7] bg-white px-4 py-2 text-xs font-medium text-[#09090B] hover:border-[#09090B] disabled:opacity-50 whitespace-nowrap shrink-0"
+                    >
+                      Retry Preview
+                    </button>
+                  </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 max-w-xl mx-auto">
-                    <div className="overflow-hidden rounded-lg border border-[#E4E4E7] bg-[#FAFAFA]">
+                  <div className="grid grid-cols-2 gap-3 max-w-lg mx-auto">
+                    <div className="overflow-hidden rounded-xl border border-[#E4E4E7] bg-[#FAFAFA]">
                       <div className="aspect-[3/4]">
                         <img
                           src={savedTryOn.beforeDataUrl}
@@ -793,12 +1523,12 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
                           className="h-full w-full object-cover object-top"
                         />
                       </div>
-                      <p className="px-3 py-2 text-xs font-medium text-[#09090B] border-t border-[#E4E4E7] bg-white">
-                        Your Photo
+                      <p className="px-3 py-2 text-xs font-medium text-[#09090B] border-t border-[#F4F4F5] bg-white truncate">
+                        Your photo
                       </p>
                     </div>
                     {referenceSlot && (
-                      <div className="overflow-hidden rounded-lg border border-[#E4E4E7] bg-[#FAFAFA]">
+                      <div className="overflow-hidden rounded-xl border border-[#E4E4E7] bg-[#FAFAFA]">
                         <div className="aspect-[3/4]">
                           <img
                             src={referenceSlot.compressed.dataUrl}
@@ -806,8 +1536,8 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
                             className="h-full w-full object-cover object-top"
                           />
                         </div>
-                        <p className="px-3 py-2 text-xs font-medium text-[#09090B] border-t border-[#E4E4E7] bg-white">
-                          Reference · {savedTryOn.referenceLabel}
+                        <p className="px-3 py-2 text-xs font-medium text-[#09090B] border-t border-[#F4F4F5] bg-white truncate">
+                          {savedTryOn.referenceLabel}
                         </p>
                       </div>
                     )}
@@ -817,197 +1547,121 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
             </div>
           </div>
 
-          {/* MIDDLE: Honest Match Score + What to Tell Your Stylist + 3-Tab Hair Care Guide */}
-          {savedTryOn.fitAndCare ? (
-            <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-              {/* Honest Match Score & Stylist Tweaks */}
-              <div className="lg:col-span-6 rounded-xl border border-[#E4E4E7] bg-white p-5 sm:p-6 space-y-5">
-                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E4E4E7] pb-4">
-                  <div>
-                    <p className="text-xs font-medium text-[#71717A]">
-                      Honest Face-Fit Assessment
-                    </p>
-                    <div className="mt-1 flex items-baseline gap-2">
-                      <span className="text-3xl font-bold text-[#09090B] tabular-nums">
-                        {savedTryOn.fitAndCare.matchScore}
-                      </span>
-                      <span className="text-sm font-medium text-[#71717A] tabular-nums">
-                        / 100
-                      </span>
-                    </div>
-                  </div>
-
-                  {(() => {
-                    const tone = getVerdictBadgeTone(savedTryOn.fitAndCare.verdict);
-                    return (
-                      <span
-                        className={`inline-flex items-center rounded-full border px-3 py-1 text-xs font-semibold ${tone.bg} ${tone.text} ${tone.border}`}
-                      >
-                        {savedTryOn.fitAndCare.verdict}
-                      </span>
-                    );
-                  })()}
-                </div>
-
-                {/* What to Tell Your Stylist Box */}
-                <div className="rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] p-4">
-                  <p className="text-xs font-semibold uppercase tracking-wide text-[#09090B]">
-                    What to Tell Your Stylist
-                  </p>
-                  <p className="mt-2 text-sm leading-relaxed text-[#09090B]">
-                    {savedTryOn.fitAndCare.whyAndSuggestions}
-                  </p>
-                </div>
+          {/* Care Kit Strip for Active Style */}
+          {activeStyleOption && (
+            <div className="rounded-2xl border border-[#E4E4E7] bg-white p-5 sm:p-6 space-y-4">
+              <div>
+                <h3 className="text-sm font-semibold text-[#09090B]">
+                  Kit to keep {activeStyleOption.name} fresh
+                </h3>
+                <p className="mt-0.5 text-xs text-[#71717A]">
+                  Jump straight to verified Abuja stockists.
+                </p>
               </div>
 
-              {/* Clean 3-Tab Hair Care Guide */}
-              <div className="lg:col-span-6 rounded-xl border border-[#E4E4E7] bg-white p-5 sm:p-6 flex flex-col justify-between">
-                <div>
-                  <div className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-[#E4E4E7]">
-                    <h3 className="text-base font-semibold text-[#09090B]">
-                      Custom Nigerian Hair Care Guide
-                    </h3>
-                    <span className="font-mono text-xs font-medium text-[#059669] tabular-nums">
-                      Lifespan: {savedTryOn.fitAndCare.hairCareRoutine.expectedLifespan}
-                    </span>
-                  </div>
-
-                  {/* 3-Tab Selector */}
+              <div className="divide-y divide-[#F4F4F5]">
+                {activeStyleOption.fitAndCare.recommendedProducts.map((item, idx) => (
                   <div
-                    role="tablist"
-                    aria-label="Hair care schedule tabs"
-                    className="mt-4 grid grid-cols-3 gap-1 rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] p-1"
-                  >
-                    {(
-                      [
-                        { id: 'daily', label: 'Daily' },
-                        { id: 'night', label: 'Night' },
-                        { id: 'wash', label: 'Wash & Lifespan' },
-                      ] as Array<{ id: CareTab; label: string }>
-                    ).map((tab) => (
-                      <button
-                        key={tab.id}
-                        type="button"
-                        role="tab"
-                        aria-selected={activeCareTab === tab.id}
-                        onClick={() => setActiveCareTab(tab.id)}
-                        className={`min-h-[38px] rounded-md px-2 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-                          activeCareTab === tab.id
-                            ? 'bg-[#09090B] text-white'
-                            : 'text-[#71717A] hover:text-[#09090B]'
-                        }`}
-                      >
-                        {tab.label}
-                      </button>
-                    ))}
-                  </div>
-
-                  <div className="mt-4 rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] p-4 min-h-[120px]">
-                    {activeCareTab === 'daily' && (
-                      <div>
-                        <p className="text-xs font-semibold text-[#09090B]">
-                          Morning &amp; Daytime Routine
-                        </p>
-                        <p className="mt-1.5 text-sm leading-relaxed text-[#71717A]">
-                          {savedTryOn.fitAndCare.hairCareRoutine.daily}
-                        </p>
-                      </div>
-                    )}
-                    {activeCareTab === 'night' && (
-                      <div>
-                        <p className="text-xs font-semibold text-[#09090B]">
-                          Nighttime Protection
-                        </p>
-                        <p className="mt-1.5 text-sm leading-relaxed text-[#71717A]">
-                          {savedTryOn.fitAndCare.hairCareRoutine.nighttime}
-                        </p>
-                      </div>
-                    )}
-                    {activeCareTab === 'wash' && (
-                      <div className="space-y-2">
-                        <div className="flex items-center justify-between text-xs">
-                          <span className="font-semibold text-[#09090B]">
-                            Abuja Humidity Wash &amp; Refresh
-                          </span>
-                          <span className="font-mono font-semibold text-[#059669] tabular-nums">
-                            {savedTryOn.fitAndCare.hairCareRoutine.expectedLifespan}
-                          </span>
-                        </div>
-                        <p className="text-sm leading-relaxed text-[#71717A]">
-                          {savedTryOn.fitAndCare.hairCareRoutine.washAndRefresh}
-                        </p>
-                      </div>
-                    )}
-                  </div>
-                </div>
-              </div>
-            </div>
-          ) : (
-            savedTryOn.fitError && (
-              <div
-                role="alert"
-                className="rounded-xl border border-[#DC2626]/30 bg-white p-5 text-xs text-[#DC2626]"
-              >
-                {savedTryOn.fitError}
-              </div>
-            )
-          )}
-
-          {/* BOTTOM: Products to Keep This Style Fresh + Book Nearby Stylist CTA */}
-          {savedTryOn.fitAndCare && (
-            <div className="rounded-xl border border-[#E4E4E7] bg-white p-5 sm:p-6 space-y-5">
-              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between border-b border-[#E4E4E7] pb-4">
-                <div>
-                  <h3 className="text-base font-semibold text-[#09090B]">
-                    Products to Keep This Style Fresh
-                  </h3>
-                  <p className="mt-0.5 text-xs text-[#71717A]">
-                    Tap Shop This to jump directly to verified Abuja stockists.
-                  </p>
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() => onBookLook(savedTryOn.referenceMapTag)}
-                  className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg bg-[#09090B] px-5 py-2.5 text-sm font-medium text-white hover:bg-[#27272A] transition-colors whitespace-nowrap"
-                >
-                  <MapPin className="h-4 w-4" aria-hidden="true" />
-                  Book a Nearby Stylist for This Look
-                </button>
-              </div>
-
-              <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-                {savedTryOn.fitAndCare.recommendedProducts.map((item, idx) => (
-                  <article
                     key={`${item.name}-${idx}`}
-                    className="flex flex-col justify-between rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] p-4"
+                    className="py-3.5 first:pt-1 last:pb-1 flex items-center justify-between gap-3"
                   >
-                    <div>
-                      <span className="text-[11px] font-medium text-[#71717A]">
-                        {item.shopCategory}
-                      </span>
-                      <h4 className="mt-1 text-sm font-semibold text-[#09090B]">
-                        {item.name}
-                      </h4>
-                      <p className="mt-1.5 text-xs leading-relaxed text-[#71717A]">
-                        {item.purpose}
-                      </p>
+                    <div className="min-w-0">
+                      <p className="text-[11px] text-[#71717A]">{item.shopCategory}</p>
+                      <h4 className="text-sm font-semibold text-[#09090B] truncate">{item.name}</h4>
+                      <p className="mt-0.5 text-xs text-[#71717A] line-clamp-2">{item.purpose}</p>
                     </div>
 
                     <button
                       type="button"
                       onClick={() => onShopCategory(item.shopCategory, item.name)}
-                      className="mt-4 inline-flex min-h-[40px] w-full items-center justify-center gap-1.5 rounded-lg border border-[#E4E4E7] bg-white px-3 py-2 text-xs font-medium text-[#09090B] hover:bg-[#F4F4F5] transition-colors"
+                      className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-[#E4E4E7] bg-white px-3.5 py-2 text-xs font-medium text-[#09090B] hover:border-[#09090B] whitespace-nowrap shrink-0"
                     >
-                      <ShoppingBag className="h-3.5 w-3.5" aria-hidden="true" />
-                      Shop This
+                      <ShoppingBag className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      <span>Shop</span>
                     </button>
-                  </article>
+                  </div>
                 ))}
               </div>
             </div>
           )}
+
+          {/* Verified Look Examples Strip */}
+          <div className="space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-[#09090B]">
+                  Verified Look Examples
+                </h3>
+                <p className="text-xs text-[#71717A]">
+                  Recent Abuja studio finishes with 1-tap booking
+                </p>
+              </div>
+            </div>
+            <div className="flex gap-3 overflow-x-auto snap-x snap-mandatory pb-1 sm:grid sm:grid-cols-3 sm:overflow-visible">
+              {buildVerifiedLookExamples(savedTryOn.gender, locations).map((look) => (
+                <article
+                  key={look.id}
+                  className="snap-start shrink-0 w-[76%] sm:w-auto rounded-2xl border border-[#E4E4E7] bg-white overflow-hidden flex flex-col justify-between"
+                >
+                  <div>
+                    <div className="aspect-[4/3] bg-[#F4F4F5] overflow-hidden">
+                      <img
+                        src={look.image}
+                        alt={`${look.styleName} at ${look.studioName}`}
+                        referrerPolicy="no-referrer"
+                        className="h-full w-full object-cover object-top"
+                      />
+                    </div>
+                    <div className="p-3.5 space-y-1">
+                      <p className="text-[11px] text-[#71717A] truncate">
+                        {look.district} · {look.faceShapeTag}
+                      </p>
+                      <h4 className="text-sm font-semibold text-[#09090B] truncate">
+                        {look.styleName}
+                      </h4>
+                      <p className="text-xs text-[#52525B] truncate">{look.studioName}</p>
+                    </div>
+                  </div>
+                  <div className="px-3.5 pb-3.5 pt-2 border-t border-[#F4F4F5] flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-[#09090B] tabular-nums">
+                      {formatNaira(look.priceNgn)}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onBookStyleHere(look.shopId, look.serviceId, look.styleName)
+                      }
+                      className="inline-flex min-h-[36px] items-center rounded-lg bg-[#09090B] px-3 py-1.5 text-[11px] font-medium text-white hover:bg-[#27272A] whitespace-nowrap"
+                    >
+                      Book Look
+                    </button>
+                  </div>
+                </article>
+              ))}
+            </div>
+          </div>
         </div>
+      )}
+
+      {/* 9:16 Barber Receipt Share Modal */}
+      <BarberReceiptModal
+        receipt={activeReceipt}
+        onClose={() => setActiveReceipt(null)}
+        onNotify={onNotify}
+      />
+
+      {/* Ask a Friend Co-Sign Comparison Modal */}
+      {savedTryOn && (
+        <AskFriendModal
+          isOpen={isAskFriendOpen}
+          onClose={() => setIsAskFriendOpen(false)}
+          options={styleOptions}
+          faceShape={
+            savedTryOn.detectedFaceShape ?? SAMPLE_FACE_ASSETS[savedTryOn.gender].faceShape
+          }
+          source={savedTryOn.faceShapeSource ?? 'manual'}
+          onNotify={onNotify}
+        />
       )}
     </div>
   );

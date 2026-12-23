@@ -80,11 +80,10 @@ export const ShopView: React.FC<ShopViewProps> = ({
 
   const filteredProducts = products.filter((p) => {
     const categoryMatch = activeCategory === 'All' || p.category === activeCategory;
-    if (!categoryMatch) return false;
-    return true;
+    return categoryMatch;
   });
 
-  // Sort style-matched items first if navigated from Style Scan
+  // Sort style-matched organic items first, keeping sponsored separated subtly
   const sortedProducts = [...filteredProducts].sort((a, b) => {
     if (styleTagHint) {
       const aMatch = a.styleMatchTags.some((t) =>
@@ -108,14 +107,14 @@ export const ShopView: React.FC<ShopViewProps> = ({
   };
 
   return (
-    <section aria-labelledby="shop-heading" className="space-y-6">
+    <section aria-labelledby="shop-heading" className="space-y-5">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <p className="text-xs font-medium text-[#71717A]">
-            Curated Abuja Marketplace · Same-Day Courier Dispatch
+            Abuja Marketplace · Same-Day Courier Dispatch
           </p>
           <h1 id="shop-heading" className="mt-1 text-2xl sm:text-3xl font-bold text-[#09090B]">
-            Wigs, Attachments &amp; Grooming Shop
+            Wigs, Attachments &amp; Grooming
           </h1>
         </div>
 
@@ -123,15 +122,19 @@ export const ShopView: React.FC<ShopViewProps> = ({
           <button
             type="button"
             onClick={onClearStyleTagHint}
-            className="w-fit rounded-lg border border-[#059669]/40 bg-[#059669]/5 px-3 py-2 text-xs font-medium text-[#059669] hover:bg-[#059669]/10"
+            className="w-fit min-h-[40px] rounded-xl border border-[#059669]/35 bg-[#059669]/5 px-3.5 py-2 text-xs font-medium text-[#059669] hover:bg-[#059669]/10"
           >
             Matched for {styleTagHint} · Clear
           </button>
         )}
       </div>
 
-      {/* Category Filter Pills */}
-      <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Product categories">
+      {/* Scroll-safe Category Filter Row */}
+      <div
+        className="flex flex-nowrap sm:flex-wrap items-center gap-1.5 overflow-x-auto pb-1 -mx-4 px-4 sm:mx-0 sm:px-0 sm:overflow-visible"
+        role="group"
+        aria-label="Product categories"
+      >
         {CATEGORIES.map((category) => {
           const active = activeCategory === category;
           return (
@@ -140,7 +143,7 @@ export const ShopView: React.FC<ShopViewProps> = ({
               type="button"
               onClick={() => onChangeCategory(category)}
               aria-pressed={active}
-              className={`min-h-[40px] rounded-lg border px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              className={`min-h-[42px] rounded-xl border px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                 active
                   ? 'border-[#09090B] bg-[#09090B] text-white'
                   : 'border-[#E4E4E7] bg-white text-[#71717A] hover:text-[#09090B]'
@@ -152,20 +155,20 @@ export const ShopView: React.FC<ShopViewProps> = ({
         })}
       </div>
 
-      {/* Sponsored Top-of-Shop Placement (Driven dynamically by Brand Ads Manager) */}
+      {/* Calm, Distinct Sponsored Partner Placement */}
       {featuredAd && (
         <aside
-          aria-label="Sponsored shop placement"
-          className="rounded-xl border border-[#E4E4E7] bg-white p-5"
+          aria-label="Sponsored partner placement"
+          className="rounded-2xl border border-dashed border-[#D4D4D8] bg-[#F4F4F5]/65 p-4 sm:p-5"
         >
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <div>
-              <div className="flex items-center gap-2 text-xs">
-                <span className="font-semibold text-[#2563EB]">Sponsored</span>
-                <span aria-hidden="true" className="text-[#71717A]">·</span>
-                <span className="text-[#71717A]">{featuredAd.brandName}</span>
-                <span aria-hidden="true" className="text-[#71717A]">·</span>
-                <span className="text-[#71717A]">Top of Shop</span>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2 text-[11px] uppercase tracking-wider text-[#71717A]">
+                <span className="font-semibold text-[#52525B]">Sponsored</span>
+                <span aria-hidden="true">·</span>
+                <span>Partner offer</span>
+                <span aria-hidden="true">·</span>
+                <span className="normal-case tracking-normal">{featuredAd.brandName}</span>
               </div>
               <h2 className="mt-1 text-base font-semibold text-[#09090B]">
                 {featuredAd.title}
@@ -175,7 +178,7 @@ export const ShopView: React.FC<ShopViewProps> = ({
             <button
               type="button"
               onClick={() => onSponsoredClick(featuredAd.id, featuredAd.linkedCategory)}
-              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-lg border border-[#2563EB] bg-[#2563EB]/5 px-4 py-2 text-xs font-medium text-[#2563EB] hover:bg-[#2563EB]/10 whitespace-nowrap shrink-0"
+              className="inline-flex min-h-[44px] w-full sm:w-auto items-center justify-center gap-1.5 rounded-xl border border-[#D4D4D8] bg-white px-4 py-2 text-xs font-medium text-[#09090B] hover:border-[#09090B] transition-colors whitespace-nowrap shrink-0"
             >
               <span>{featuredAd.ctaLabel}</span>
               <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
@@ -185,47 +188,46 @@ export const ShopView: React.FC<ShopViewProps> = ({
       )}
 
       {/* Clean Product Grid */}
-      <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3">
+      <div className="grid grid-cols-1 gap-4 sm:gap-5 sm:grid-cols-2 lg:grid-cols-3">
         {sortedProducts.map((product) => {
           const isJustAdded = justAddedId === product.id;
           return (
             <article
               key={product.id}
-              className="group flex flex-col justify-between overflow-hidden rounded-xl border border-[#E4E4E7] bg-white transition-transform duration-150 hover:-translate-y-0.5"
+              className={`group flex flex-col justify-between overflow-hidden rounded-2xl border transition-colors ${
+                product.sponsored
+                  ? 'border-dashed border-[#D4D4D8] bg-[#FAFAFA]'
+                  : 'border-[#E4E4E7] bg-white'
+              }`}
             >
               <div>
-                <div className="aspect-[4/3] w-full overflow-hidden border-b border-[#E4E4E7] bg-[#FAFAFA]">
+                <div className="aspect-[4/3] w-full overflow-hidden border-b border-[#E4E4E7] bg-[#F4F4F5]">
                   <ProductVisual product={product} />
                 </div>
 
-                <div className="p-5">
-                  {/* Unboxed clean metadata */}
-                  <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                <div className="p-4 sm:p-5">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+                    {product.sponsored && (
+                      <span className="font-semibold uppercase tracking-wide text-[11px] text-[#52525B]">
+                        Sponsored
+                      </span>
+                    )}
                     {product.verifiedSeller && (
                       <span className="inline-flex items-center gap-1 font-medium text-[#059669]">
                         <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
-                        Verified Seller
+                        Verified
                       </span>
                     )}
                     {product.sameDayAbuja && (
-                      <>
-                        <span aria-hidden="true" className="text-[#71717A]">·</span>
-                        <span className="inline-flex items-center gap-1 text-[#71717A]">
-                          <Truck className="h-3 w-3" aria-hidden="true" />
-                          Same-day Abuja delivery
-                        </span>
-                      </>
-                    )}
-                    {product.sponsored && (
-                      <>
-                        <span aria-hidden="true" className="text-[#71717A]">·</span>
-                        <span className="font-semibold text-[#2563EB]">Sponsored</span>
-                      </>
+                      <span className="inline-flex items-center gap-1 text-[#71717A]">
+                        <Truck className="h-3 w-3" aria-hidden="true" />
+                        Same-day Abuja
+                      </span>
                     )}
                   </div>
 
                   <p className="mt-2 text-xs text-[#71717A]">{product.brand}</p>
-                  <h2 className="mt-0.5 text-base font-semibold text-[#09090B]">
+                  <h2 className="mt-0.5 text-base font-semibold text-[#09090B] leading-snug">
                     {product.name}
                   </h2>
                   <p className="mt-1.5 text-xs leading-relaxed text-[#71717A]">
@@ -234,7 +236,7 @@ export const ShopView: React.FC<ShopViewProps> = ({
                 </div>
               </div>
 
-              <div className="flex items-center justify-between gap-3 border-t border-[#E4E4E7] px-5 py-4">
+              <div className="flex items-center justify-between gap-3 border-t border-[#E4E4E7] px-4 sm:px-5 py-3.5">
                 <span className="text-base font-bold text-[#09090B] tabular-nums">
                   {formatNaira(product.priceNgn)}
                 </span>
@@ -242,7 +244,7 @@ export const ShopView: React.FC<ShopViewProps> = ({
                   type="button"
                   onClick={() => handleAdd(product)}
                   aria-label={`Add ${product.name} to bag`}
-                  className={`inline-flex min-h-[42px] items-center gap-1.5 rounded-lg px-4 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
+                  className={`inline-flex min-h-[44px] items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
                     isJustAdded
                       ? 'bg-[#059669] text-white'
                       : 'bg-[#09090B] text-white hover:bg-[#27272A]'
