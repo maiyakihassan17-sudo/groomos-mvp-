@@ -215,4 +215,34 @@ describe('Supabase & PostgreSQL DDL migrations', () => {
       }
     }
   });
+
+  it('defines hardened guest_merges table and merge_guest_onboarding RPC aligned with core schema', () => {
+    const mergeMigrationPath = path.join(
+      root,
+      'supabase/migrations/20261225000000_guest_merges_and_rpc.sql'
+    );
+    const mergeSql = fs.readFileSync(mergeMigrationPath, 'utf8');
+    assertBalancedSql('guest merge migration', mergeSql);
+
+    assert.match(mergeSql, /alter table public\.profiles[\s\S]*?add column if not exists location_consent_at timestamptz/i);
+    assert.match(mergeSql, /create table if not exists public\.guest_merges\b/i);
+    assert.match(mergeSql, /alter table public\.guest_merges enable row level security;/i);
+    assert.match(mergeSql, /drop policy if exists guest_merges_owner_select on public\.guest_merges;/i);
+    assert.match(mergeSql, /drop policy if exists guest_merges_service_all on public\.guest_merges;/i);
+    assert.match(mergeSql, /create or replace function public\.merge_guest_onboarding\(/i);
+    assert.match(mergeSql, /security definer/i);
+    assert.match(mergeSql, /GUEST_ID_OWNED_BY_OTHER_ACCOUNT/i);
+    assert.match(mergeSql, /revoke all on function public\.merge_guest_onboarding\([\s\S]*?\) from public, anon;/i);
+    assert.match(mergeSql, /grant execute on function public\.merge_guest_onboarding\([\s\S]*?\) to authenticated, service_role;/i);
+
+    // Ensure atomic claim happens BEFORE salon_partners insert
+    const claimIdx = mergeSql.search(/insert into public\.guest_merges/i);
+    const salonIdx = mergeSql.search(/insert into public\.salon_partners/i);
+    assert.ok(claimIdx > 0 && salonIdx > claimIdx, 'guest_merges claim must execute before salon_partners insert');
+
+    // Aligns with real schema columns (studio_name, address_landmark, lat/lng) instead of stale aliases
+    assert.match(mergeSql, /studio_name,\s*contact_phone_e164,\s*whatsapp_phone_e164/i);
+    assert.match(mergeSql, /address_landmark,\s*lat,\s*lng/i);
+    assert.doesNotMatch(mergeSql, /insert into public\.salon_partners[\s\S]{0,400}geo_point/i);
+  });
 });

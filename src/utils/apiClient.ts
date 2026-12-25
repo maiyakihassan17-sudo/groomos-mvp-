@@ -62,6 +62,11 @@ export async function apiFetch(
   return response;
 }
 
+export function resetSessionToken(): void {
+  memorySessionToken = null;
+  sessionPromise = null;
+}
+
 export function createIdempotencyKey(prefix: string): string {
   const rand =
     typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'

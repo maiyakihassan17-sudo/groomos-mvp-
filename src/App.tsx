@@ -11,6 +11,7 @@ import {
   HairGoal,
   MapFilter,
   NavTab,
+  OnboardingStatus,
   OnboardingTrack,
   PaymentMode,
   ProductItem,
@@ -42,7 +43,15 @@ import {
 } from './utils/validationSchemas';
 import { useLocalStorageState } from './hooks/useLocalStorageState';
 import { useOnlineStatus } from './hooks/usePWAInstall';
-import { ensureSessionToken } from './utils/apiClient';
+import { apiFetch, ensureSessionToken, resetSessionToken } from './utils/apiClient';
+import {
+  CUSTOMER_DRAFT_KEY,
+  ONBOARDING_STATUS_KEY,
+  SALON_DRAFT_KEY,
+  clearGuestLocalState,
+  getOrCreateGuestId,
+  shouldShowFirstTimeGate,
+} from './utils/guestOnboarding';
 import { installWebVitalsObserver, trackEvent } from './utils/telemetry';
 import { NavigationShell } from './components/NavigationShell';
 import { RouteErrorBoundary } from './components/RouteErrorBoundary';
@@ -54,6 +63,7 @@ import { CartDrawer } from './components/CartDrawer';
 import { PortalView } from './components/PortalView';
 import { OnboardingModal } from './components/OnboardingModal';
 import { StudioReviewsModal } from './components/StudioReviewsModal';
+import { WelcomeGate } from './components/WelcomeGate';
 
 export default function App() {
   const isOnline = useOnlineStatus();
@@ -131,6 +141,11 @@ export default function App() {
     'groomos_partner_draft_v1',
     null
   );
+  const [onboardingStatus, setOnboardingStatus] = useLocalStorageState<OnboardingStatus>(
+    ONBOARDING_STATUS_KEY,
+    'unset'
+  );
+  const [guestId, setGuestId] = useState<string>(() => getOrCreateGuestId());
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [onboardingTrack, setOnboardingTrack] = useState<OnboardingTrack>('customer');
   const [preselectedChairId, setPreselectedChairId] = useState<string | null>(null);
@@ -149,12 +164,21 @@ export default function App() {
     setOnboardingOpen(true);
   }, []);
 
+  const handleAccountLinked = useCallback(
+    (profile: CustomerProfileRecord, preferences: CustomerPreferencesRecord) => {
+      setCustomerRecord({ profile, preferences });
+    },
+    [setCustomerRecord]
+  );
+
   const handleCustomerCompleted = useCallback(
     (profile: CustomerProfileRecord, preferences: CustomerPreferencesRecord) => {
       setCustomerRecord({ profile, preferences });
+      setOnboardingStatus('completed');
       if (preferences.hairContext === 'men' || preferences.hairContext === 'women') {
         setGender(preferences.hairContext);
       }
+      const cityName = preferences.city || 'Abuja';
       const coords =
         preferences.locationConsent &&
         typeof preferences.lat === 'number' &&
@@ -162,24 +186,33 @@ export default function App() {
           ? { lat: preferences.lat, lng: preferences.lng, source: 'gps' as const }
           : { ...(DISTRICT_COORDS[preferences.district] ?? DISTRICT_COORDS['Wuse II']), source: 'area' as const };
       setUserLocation({
-        label: `${preferences.district}, Abuja`,
+        label: `${preferences.district}, ${cityName}`,
+        city: cityName === 'Lagos' || cityName === 'Port Harcourt' ? cityName : 'Abuja',
         source: coords.source,
         lat: coords.lat,
         lng: coords.lng,
         district: preferences.district,
       });
+      setActiveTab('scan');
+      window.scrollTo({ top: 0, behavior: 'auto' });
     },
-    [setCustomerRecord, setUserLocation]
+    [setCustomerRecord, setOnboardingStatus, setUserLocation]
   );
 
   const handlePartnerSaved = useCallback(
     (partner: SalonPartnerDraft, shopLocation: ShopLocation | null) => {
       setPartnerDraft(partner);
+      setOnboardingStatus('completed');
       if (shopLocation) {
         setSelectedShopId(shopLocation.id);
       }
+      if (partner.verificationStatus === 'pending_review') {
+        setPortalSubTab('salon');
+        setActiveTab('portal');
+        window.scrollTo({ top: 0, behavior: 'auto' });
+      }
     },
-    [setPartnerDraft]
+    [setOnboardingStatus, setPartnerDraft]
   );
 
   const handlePartnerStatusChanged = useCallback(
@@ -268,6 +301,23 @@ export default function App() {
     },
     []
   );
+
+  const handleSignOut = useCallback(async () => {
+    try {
+      await apiFetch('/api/auth/sign-out', { method: 'POST' });
+    } catch {
+      // Clear local identity even when offline
+    }
+    resetSessionToken();
+    clearGuestLocalState();
+    setGuestId(getOrCreateGuestId());
+    setCustomerRecord(null);
+    setPartnerDraft(null);
+    setOnboardingOpen(false);
+    setOnboardingStatus('unset');
+    setActiveTab('scan');
+    notify('Signed out · device draft cleared', 'obsidian');
+  }, [notify, setCustomerRecord, setOnboardingStatus, setPartnerDraft]);
 
   // Cross-module handlers from AI Style Scan
   const handleFindStylistsFromScan = (styleTag: string) => {
@@ -517,6 +567,53 @@ export default function App() {
   );
 
   const cartCount = cart.reduce((sum, item) => sum + item.quantity, 0);
+  const showWelcomeGate = shouldShowFirstTimeGate({
+    onboardingStatus,
+    hasCustomerProfile: Boolean(customerRecord?.profile),
+    hasPartnerDraft: Boolean(partnerDraft),
+  });
+  const hasSavedOnboardingDraft = (() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      return Boolean(
+        window.localStorage.getItem(CUSTOMER_DRAFT_KEY) ||
+          window.localStorage.getItem(SALON_DRAFT_KEY)
+      );
+    } catch {
+      return false;
+    }
+  })();
+
+  if (showWelcomeGate) {
+    return (
+      <>
+        <WelcomeGate
+          hasSavedDraft={hasSavedOnboardingDraft}
+          onSelectTrack={(track) => {
+            setOnboardingStatus('browsing');
+            handleOpenOnboarding(track);
+          }}
+          onBrowseFirst={() => {
+            setOnboardingStatus('browsing');
+            notify('Browsing as guest — tap Finish Sign-Up anytime', 'obsidian');
+          }}
+        />
+        <OnboardingModal
+          isOpen={onboardingOpen}
+          initialTrack={onboardingTrack}
+          guestId={guestId}
+          firstRunMode
+          onClose={() => setOnboardingOpen(false)}
+          existingCustomer={customerRecord}
+          existingPartner={partnerDraft}
+          onAccountLinked={handleAccountLinked}
+          onCustomerCompleted={handleCustomerCompleted}
+          onPartnerSaved={handlePartnerSaved}
+          onNotify={notify}
+        />
+      </>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-[#FAFAFA] text-[#09090B] pb-[calc(5.5rem+env(safe-area-inset-bottom))] md:pb-12">
@@ -664,7 +761,9 @@ export default function App() {
               customerProfile={customerRecord?.profile ?? null}
               customerPreferences={customerRecord?.preferences ?? null}
               partnerDraft={partnerDraft}
+              onboardingStatus={onboardingStatus}
               onOpenOnboarding={handleOpenOnboarding}
+              onSignOut={() => void handleSignOut()}
               onPartnerStatusChanged={handlePartnerStatusChanged}
               onNotify={notify}
             />
@@ -686,9 +785,12 @@ export default function App() {
       <OnboardingModal
         isOpen={onboardingOpen}
         initialTrack={onboardingTrack}
+        guestId={guestId}
+        firstRunMode={onboardingStatus !== 'completed'}
         onClose={() => setOnboardingOpen(false)}
         existingCustomer={customerRecord}
         existingPartner={partnerDraft}
+        onAccountLinked={handleAccountLinked}
         onCustomerCompleted={handleCustomerCompleted}
         onPartnerSaved={handlePartnerSaved}
         onNotify={notify}

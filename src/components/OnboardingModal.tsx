@@ -39,10 +39,16 @@ import {
 import { apiFetch, createIdempotencyKey } from '../utils/apiClient';
 import { trackEvent } from '../utils/telemetry';
 import { formatNaira } from '../utils/groomLogic';
+import { AREA_PRESETS, CITY_HUBS } from '../utils/locationLogic';
+import {
+  CUSTOMER_DRAFT_KEY,
+  CUSTOMER_STEP_KEY,
+  MERGE_IDEM_KEY,
+  SALON_DRAFT_KEY,
+  SALON_STEP_KEY,
+  getOrCreateGuestId,
+} from '../utils/guestOnboarding';
 import { ServicesCatalogBuilder } from './ServicesCatalogBuilder';
-
-const CUSTOMER_DRAFT_KEY = 'groomos_customer_onboarding_draft_v1';
-const SALON_DRAFT_KEY = 'groomos_salon_onboarding_draft_v1';
 
 const DAY_LABELS: Record<WeekDay, string> = {
   mon: 'Mon',
@@ -57,6 +63,8 @@ const DAY_LABELS: Record<WeekDay, string> = {
 interface OnboardingModalProps {
   isOpen: boolean;
   initialTrack?: OnboardingTrack;
+  guestId?: string;
+  firstRunMode?: boolean;
   onClose: () => void;
   existingCustomer?: {
     profile: CustomerProfileRecord;
@@ -68,6 +76,10 @@ interface OnboardingModalProps {
     preferences: CustomerPreferencesRecord
   ) => void;
   onPartnerSaved: (partner: SalonPartnerDraft, shopLocation: ShopLocation | null) => void;
+  onAccountLinked?: (
+    profile: CustomerProfileRecord,
+    preferences: CustomerPreferencesRecord
+  ) => void;
   onNotify: (message: string, tone?: 'emerald' | 'amber' | 'cobalt' | 'obsidian') => void;
 }
 
@@ -146,11 +158,14 @@ function createInitialSalonDraft(existing?: SalonPartnerDraft | null): SalonPart
 export const OnboardingModal: React.FC<OnboardingModalProps> = ({
   isOpen,
   initialTrack = 'customer',
+  guestId: propGuestId,
+  firstRunMode = false,
   onClose,
   existingCustomer,
   existingPartner,
   onCustomerCompleted,
   onPartnerSaved,
+  onAccountLinked,
   onNotify,
 }) => {
   const [track, setTrack] = useState<OnboardingTrack>(initialTrack);
@@ -166,19 +181,26 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
   const [submitError, setSubmitError] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [hasSavedDraft, setHasSavedDraft] = useState(false);
-  const [otpRequested, setOtpRequested] = useState(false);
+  const [otpChannel, setOtpChannel] = useState<'phone' | 'email'>('phone');
+  const [otpChallengeId, setOtpChallengeId] = useState<string | null>(null);
+  const [otpPreviewCode, setOtpPreviewCode] = useState<string | null>(null);
   const [otpCode, setOtpCode] = useState('');
+  const [otpBusy, setOtpBusy] = useState(false);
   const [otpVerified, setOtpVerified] = useState(false);
+  const [otpNotice, setOtpNotice] = useState('');
+  const [mergeStatusNote, setMergeStatusNote] = useState('');
   const [showGpsConsent, setShowGpsConsent] = useState(false);
   const [newChairLabel, setNewChairLabel] = useState('');
   const [newChairStylist, setNewChairStylist] = useState('');
 
-  // Restore autosaved drafts when modal opens
+  // Restore autosaved drafts and last active step when modal opens
   useEffect(() => {
     if (!isOpen) return;
     setTrack(initialTrack);
     setFieldErrors({});
     setSubmitError('');
+    setOtpNotice('');
+    setMergeStatusNote('');
     trackEvent('onboarding_started', 1, { track: initialTrack });
 
     try {
@@ -191,6 +213,13 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
         setCustomerDraft(createInitialCustomerDraft(existingCustomer));
       }
 
+      const savedCustomerStep = Number(localStorage.getItem(CUSTOMER_STEP_KEY));
+      if (savedCustomerStep >= 1 && savedCustomerStep <= 3) {
+        setCustomerStep(savedCustomerStep as 1 | 2 | 3);
+      } else {
+        setCustomerStep(1);
+      }
+
       const savedSalonRaw = localStorage.getItem(SALON_DRAFT_KEY);
       if (savedSalonRaw) {
         const parsed = JSON.parse(savedSalonRaw) as SalonPartnerDraft;
@@ -199,45 +228,230 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
       } else {
         setSalonDraft(createInitialSalonDraft(existingPartner));
       }
+
+      const savedSalonStep = Number(localStorage.getItem(SALON_STEP_KEY));
+      if (savedSalonStep >= 1 && savedSalonStep <= 4) {
+        setSalonStep(savedSalonStep as 1 | 2 | 3 | 4);
+      } else {
+        setSalonStep(1);
+      }
     } catch {
-      // Ignore corrupt draft cache
+      // Ignore corrupt draft caches
     }
   }, [isOpen, initialTrack, existingCustomer, existingPartner]);
 
-  // Autosave drafts on change
+  // Autosave drafts & step progress on change
   useEffect(() => {
     if (!isOpen) return;
     try {
       localStorage.setItem(CUSTOMER_DRAFT_KEY, JSON.stringify(customerDraft));
+      localStorage.setItem(CUSTOMER_STEP_KEY, String(customerStep));
     } catch {
       // Ignore storage quota errors
     }
-  }, [isOpen, customerDraft]);
+  }, [isOpen, customerDraft, customerStep]);
 
   useEffect(() => {
     if (!isOpen) return;
     try {
       localStorage.setItem(SALON_DRAFT_KEY, JSON.stringify(salonDraft));
+      localStorage.setItem(SALON_STEP_KEY, String(salonStep));
     } catch {
       // Ignore storage quota errors
     }
-  }, [isOpen, salonDraft]);
+  }, [isOpen, salonDraft, salonStep]);
 
   if (!isOpen) return null;
 
+  const activeGuestId = propGuestId || getOrCreateGuestId();
   const totalSteps = track === 'customer' ? 3 : 4;
   const activeStep = track === 'customer' ? customerStep : salonStep;
+
+  const getStableMergeIdemKey = (): string => {
+    try {
+      const existing = localStorage.getItem(MERGE_IDEM_KEY);
+      if (existing) return existing;
+      const fresh = createIdempotencyKey('merge');
+      localStorage.setItem(MERGE_IDEM_KEY, fresh);
+      return fresh;
+    } catch {
+      return createIdempotencyKey('merge');
+    }
+  };
+
+  const syncBaseProfileMerge = async (roleIntent: OnboardingTrack, overrideName?: string) => {
+    const res = await apiFetch(
+      '/api/auth/merge-guest',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          guestId: activeGuestId,
+          roleIntent,
+          fullName: (overrideName ?? customerDraft.fullName).trim() || undefined,
+          displayHandle: customerDraft.displayHandle.trim() || undefined,
+          phoneE164: customerDraft.phoneE164 || undefined,
+          email: customerDraft.email || undefined,
+          city: customerDraft.city || 'Abuja',
+          district: customerDraft.district || 'Wuse II',
+          hairContext: customerDraft.hairContext,
+          budgetTier: customerDraft.budgetTier,
+          touchupIntervalDays: customerDraft.touchupIntervalDays,
+          locationConsent: customerDraft.locationConsent,
+          draftSalon:
+            roleIntent === 'salon_owner' && salonDraft.studioName.trim().length >= 2
+              ? salonDraft
+              : null,
+        }),
+      },
+      getStableMergeIdemKey()
+    );
+    const data = (await res.json().catch(() => ({}))) as {
+      status?: string;
+      keptExistingRole?: boolean;
+      keptExistingSalon?: boolean;
+      profile?: CustomerProfileRecord | null;
+      preferences?: CustomerPreferencesRecord | null;
+      error?: string;
+    };
+    if (res.ok && data.profile && data.preferences) {
+      onAccountLinked?.(data.profile, data.preferences);
+      if (data.keptExistingRole || data.keptExistingSalon) {
+        setMergeStatusNote(
+          'Existing account found — we kept your verified role and studio details while syncing missing preferences.'
+        );
+      } else if (data.status === 'already_merged') {
+        setMergeStatusNote('Account draft already synced safely.');
+      }
+      return true;
+    }
+    if (!res.ok) {
+      setOtpNotice(data.error || 'Saved locally — sync will retry on finish.');
+    }
+    return false;
+  };
+
+  const handleRequestOtp = async () => {
+    const destination =
+      otpChannel === 'phone'
+        ? (customerDraft.phoneE164 || '').trim()
+        : (customerDraft.email || '').trim();
+    if (!destination) {
+      setOtpNotice(
+        otpChannel === 'phone'
+          ? 'Enter your Nigerian phone number first.'
+          : 'Enter your email address first.'
+      );
+      return;
+    }
+    setOtpBusy(true);
+    setOtpNotice('');
+    try {
+      const res = await apiFetch('/api/auth/otp/request', {
+        method: 'POST',
+        body: JSON.stringify({
+          channel: otpChannel,
+          destination,
+          roleIntent: track,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        challengeId?: string;
+        previewCode?: string;
+        isExistingAccount?: boolean;
+        error?: string;
+      };
+      if (!res.ok || !data.challengeId) {
+        setOtpNotice(data.error || 'Could not send verification code.');
+        return;
+      }
+      setOtpChallengeId(data.challengeId);
+      setOtpPreviewCode(data.previewCode ?? null);
+      setOtpCode(data.previewCode ?? '');
+      setOtpNotice(
+        data.isExistingAccount
+          ? 'Existing account detected — verifying signs you in safely.'
+          : data.previewCode
+            ? `Sandbox code ready: ${data.previewCode}`
+            : 'Code sent — enter the 6 digits you received.'
+      );
+      onNotify(
+        data.previewCode ? `Sandbox OTP ready: ${data.previewCode}` : 'Verification code sent',
+        'cobalt'
+      );
+    } finally {
+      setOtpBusy(false);
+    }
+  };
+
+  const handleVerifyOtp = async () => {
+    if (!otpChallengeId) return;
+    setOtpBusy(true);
+    setOtpNotice('');
+    try {
+      const res = await apiFetch('/api/auth/otp/verify', {
+        method: 'POST',
+        body: JSON.stringify({
+          challengeId: otpChallengeId,
+          code: otpCode.trim(),
+          fullName: customerDraft.fullName.trim() || undefined,
+          roleIntent: track,
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        verified?: boolean;
+        isExistingAccount?: boolean;
+        profile?: CustomerProfileRecord;
+        preferences?: CustomerPreferencesRecord;
+        error?: string;
+      };
+      if (!res.ok || !data.verified) {
+        setOtpNotice(data.error || 'Invalid code. Please try again.');
+        return;
+      }
+      setOtpVerified(true);
+      setOtpPreviewCode(null);
+      await syncBaseProfileMerge(track, data.profile?.fullName);
+      setOtpNotice(
+        data.isExistingAccount
+          ? 'Signed into existing account · progress synced.'
+          : 'Verified · draft progress now synced.'
+      );
+      onNotify('Contact verified & synced', 'emerald');
+    } finally {
+      setOtpBusy(false);
+    }
+  };
+
+  const handleContinueGuestPreview = async () => {
+    setOtpBusy(true);
+    try {
+      await syncBaseProfileMerge(track);
+      setOtpVerified(true);
+      setOtpNotice('Sandbox guest session active — progress autosaves safely.');
+      onNotify('Sandbox session started', 'obsidian');
+    } finally {
+      setOtpBusy(false);
+    }
+  };
 
   const handleResetDraft = () => {
     if (track === 'customer') {
       localStorage.removeItem(CUSTOMER_DRAFT_KEY);
+      localStorage.removeItem(CUSTOMER_STEP_KEY);
       setCustomerDraft(createInitialCustomerDraft(null));
       setCustomerStep(1);
     } else {
       localStorage.removeItem(SALON_DRAFT_KEY);
+      localStorage.removeItem(SALON_STEP_KEY);
       setSalonDraft(createInitialSalonDraft(null));
       setSalonStep(1);
     }
+    setOtpChallengeId(null);
+    setOtpPreviewCode(null);
+    setOtpCode('');
+    setOtpVerified(false);
+    setOtpNotice('');
+    setMergeStatusNote('');
     setFieldErrors({});
     setSubmitError('');
     setHasSavedDraft(false);
@@ -311,6 +525,8 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
         return;
       }
       localStorage.removeItem(CUSTOMER_DRAFT_KEY);
+      localStorage.removeItem(CUSTOMER_STEP_KEY);
+      localStorage.removeItem(MERGE_IDEM_KEY);
       onCustomerCompleted(data.profile, data.preferences);
       trackEvent('onboarding_completed', 1, { track: 'customer', district: data.preferences.district });
       onNotify(`Welcome, ${data.profile.fullName.split(' ')[0]} · Preferences synced`, 'emerald');
@@ -372,6 +588,8 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
       setSalonDraft(data.partner);
       if (targetStatus === 'pending_review') {
         localStorage.removeItem(SALON_DRAFT_KEY);
+        localStorage.removeItem(SALON_STEP_KEY);
+        localStorage.removeItem(MERGE_IDEM_KEY);
         trackEvent('salon_submitted_review', data.partner.services.length, {
           district: data.partner.district,
         });
@@ -609,58 +827,108 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                 </div>
               </div>
 
-              {/* Demo-safe OTP check */}
-              <div className="rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] p-3.5 flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
-                <div className="flex items-center gap-2 text-xs text-[#71717A]">
-                  <ShieldCheck
-                    className={`h-4 w-4 shrink-0 ${
-                      otpVerified ? 'text-[#059669]' : 'text-[#71717A]'
-                    }`}
-                    aria-hidden="true"
-                  />
-                  <span>
-                    {otpVerified
-                      ? 'Contact verified for this session'
-                      : 'Optional quick code verification (preview safe)'}
+              {/* Server-Backed Email/Phone OTP + Sandbox Guest Preview */}
+              <div className="rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] p-3.5 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs text-[#09090B] font-medium">
+                    <ShieldCheck
+                      className={`h-4 w-4 shrink-0 ${
+                        otpVerified ? 'text-[#059669]' : 'text-[#52525B]'
+                      }`}
+                      aria-hidden="true"
+                    />
+                    <span>
+                      {otpVerified
+                        ? 'Account verified & draft synced'
+                        : firstRunMode
+                          ? 'Verify contact (Sandbox preview)'
+                          : 'Verify phone or email OTP'}
+                    </span>
+                  </div>
+                  <span className="rounded-full border border-[#D97706]/30 bg-[#D97706]/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-[#B45309]">
+                    Sandbox
                   </span>
                 </div>
-                {!otpVerified && !otpRequested && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setOtpRequested(true);
-                      onNotify('Preview code sent: 2468', 'cobalt');
-                    }}
-                    className="inline-flex min-h-[38px] items-center justify-center rounded-lg border border-[#E4E4E7] bg-white px-3 text-xs font-medium text-[#09090B] hover:bg-[#F4F4F5] whitespace-nowrap"
-                  >
-                    Send Code
-                  </button>
+
+                {!otpVerified && (
+                  <>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <div className="inline-flex rounded-lg border border-[#E4E4E7] bg-white p-0.5 text-[11px]">
+                        <button
+                          type="button"
+                          onClick={() => setOtpChannel('phone')}
+                          className={`rounded-md px-2.5 py-1 font-medium ${
+                            otpChannel === 'phone'
+                              ? 'bg-[#09090B] text-white'
+                              : 'text-[#71717A]'
+                          }`}
+                        >
+                          Phone OTP
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setOtpChannel('email')}
+                          className={`rounded-md px-2.5 py-1 font-medium ${
+                            otpChannel === 'email'
+                              ? 'bg-[#09090B] text-white'
+                              : 'text-[#71717A]'
+                          }`}
+                        >
+                          Email OTP
+                        </button>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={otpBusy}
+                        onClick={() => void handleRequestOtp()}
+                        className="inline-flex min-h-[34px] items-center rounded-lg border border-[#E4E4E7] bg-white px-3 text-xs font-medium text-[#09090B] hover:bg-[#F4F4F5] disabled:opacity-60 whitespace-nowrap"
+                      >
+                        {otpChallengeId ? 'Resend Code' : 'Send Code'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={otpBusy}
+                        onClick={() => void handleContinueGuestPreview()}
+                        className="inline-flex min-h-[34px] items-center rounded-lg px-2.5 text-xs font-medium text-[#52525B] underline underline-offset-2 hover:text-[#09090B] disabled:opacity-60 whitespace-nowrap"
+                      >
+                        Guest Preview
+                      </button>
+                    </div>
+
+                    {otpChallengeId && (
+                      <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          maxLength={6}
+                          value={otpCode}
+                          onChange={(e) =>
+                            setOtpCode(e.target.value.replace(/\D/g, '').slice(0, 6))
+                          }
+                          placeholder={otpPreviewCode || '6-digit code'}
+                          aria-label="6-digit verification code"
+                          className="w-28 min-h-[38px] rounded-lg border border-[#E4E4E7] bg-white px-2.5 text-center font-mono text-xs tabular-nums"
+                        />
+                        <button
+                          type="button"
+                          disabled={otpBusy || otpCode.length !== 6}
+                          onClick={() => void handleVerifyOtp()}
+                          className="min-h-[38px] rounded-lg bg-[#09090B] px-3.5 text-xs font-semibold text-white disabled:opacity-50"
+                        >
+                          Verify
+                        </button>
+                      </div>
+                    )}
+                  </>
                 )}
-                {!otpVerified && otpRequested && (
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      maxLength={4}
-                      value={otpCode}
-                      onChange={(e) => setOtpCode(e.target.value)}
-                      placeholder="2468"
-                      aria-label="4-digit verification code"
-                      className="w-20 min-h-[38px] rounded-lg border border-[#E4E4E7] bg-white px-2.5 text-center font-mono text-xs tabular-nums"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (otpCode.length === 4) {
-                          setOtpVerified(true);
-                          onNotify('Verified', 'emerald');
-                        }
-                      }}
-                      className="min-h-[38px] rounded-lg bg-[#09090B] px-3 text-xs font-medium text-white"
-                    >
-                      Verify
-                    </button>
-                  </div>
+
+                {otpNotice && (
+                  <p className="text-[11px] text-[#52525B] leading-snug">{otpNotice}</p>
+                )}
+                {mergeStatusNote && (
+                  <p className="rounded-lg border border-[#059669]/25 bg-[#059669]/5 px-2.5 py-1.5 text-[11px] font-medium text-[#059669]">
+                    {mergeStatusNote}
+                  </p>
                 )}
               </div>
             </div>
@@ -712,18 +980,24 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                 <select
                   id="cust-district"
                   value={customerDraft.district}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    const chosen = AREA_PRESETS.find((p) => p.district === e.target.value);
                     setCustomerDraft((prev) => ({
                       ...prev,
+                      city: chosen?.city ?? prev.city,
                       district: e.target.value as ShopLocation['district'],
-                    }))
-                  }
+                    }));
+                  }}
                   className="w-full min-h-[44px] rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] px-3.5 text-sm text-[#09090B]"
                 >
-                  {ABUJA_DISTRICTS.map((d) => (
-                    <option key={d} value={d}>
-                      {d}, Abuja
-                    </option>
+                  {CITY_HUBS.map((hub) => (
+                    <optgroup key={hub.city} label={hub.city}>
+                      {AREA_PRESETS.filter((p) => p.city === hub.city).map((p) => (
+                        <option key={p.id} value={p.district}>
+                          {p.district}, {hub.city}
+                        </option>
+                      ))}
+                    </optgroup>
                   ))}
                 </select>
               </div>
@@ -1227,6 +1501,8 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
               services={salonDraft.services}
               chairs={salonDraft.chairs}
               studioCategory={salonDraft.category}
+              salonId={salonDraft.id}
+              city={salonDraft.city}
               onChange={(services) => setSalonDraft((prev) => ({ ...prev, services }))}
               validationError={fieldErrors.services}
             />
@@ -1330,7 +1606,8 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                 <ShieldCheck className="h-4 w-4 text-[#059669] shrink-0 mt-0.5" aria-hidden="true" />
                 <span>
                   New studios publish as <strong>Pending Review</strong> first. Verified status is
-                  enabled only after GroomOS confirms your Abuja address and payout account.
+                  enabled only after GroomOS confirms your address and payout details. No API keys
+                  or technical secrets are ever required from studio partners.
                 </span>
               </div>
             </div>

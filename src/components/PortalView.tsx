@@ -9,6 +9,7 @@ import {
   CloudOff,
   ClipboardCheck,
   Loader2,
+  LogOut,
   Megaphone,
   Pause,
   Play,
@@ -30,6 +31,7 @@ import {
   CustomerPreferencesRecord,
   CustomerProfileRecord,
   Gender,
+  OnboardingStatus,
   OnboardingTrack,
   ProfileRole,
   QueueEntry,
@@ -79,7 +81,9 @@ interface PortalViewProps {
   customerProfile?: CustomerProfileRecord | null;
   customerPreferences?: CustomerPreferencesRecord | null;
   partnerDraft?: SalonPartnerDraft | null;
+  onboardingStatus?: OnboardingStatus;
   onOpenOnboarding?: (track: OnboardingTrack) => void;
+  onSignOut?: () => void;
   onPartnerStatusChanged?: (partner: SalonPartnerDraft) => void;
   onNotify?: (message: string, tone?: 'emerald' | 'amber' | 'cobalt' | 'obsidian') => void;
 }
@@ -116,7 +120,9 @@ export const PortalView: React.FC<PortalViewProps> = ({
   customerProfile,
   customerPreferences,
   partnerDraft,
+  onboardingStatus = 'unset',
   onOpenOnboarding,
+  onSignOut,
   onPartnerStatusChanged,
   onNotify,
 }) => {
@@ -415,37 +421,57 @@ export const PortalView: React.FC<PortalViewProps> = ({
               ) : (
                 <>
                   <h2 className="text-lg font-semibold text-[#09090B]">
-                    Sign up or complete your profile
+                    {onboardingStatus === 'browsing'
+                      ? 'Finish Sign-Up'
+                      : 'Sign up or complete your profile'}
                   </h2>
                   <p className="text-xs leading-relaxed text-[#71717A]">
-                    Save your Abuja area, hair context, budget tier, and touch-up schedule so Scan,
-                    Map, and Book stay personalized.
+                    Save your neighborhood, hair context, budget tier, and touch-up schedule so Scan,
+                    Map, and Book stay personalized across reloads.
                   </p>
                 </>
               )}
             </div>
-            {onOpenOnboarding && (
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => onOpenOnboarding('customer')}
-                  className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[#09090B] px-4 py-2 text-xs font-semibold text-white hover:bg-[#27272A] whitespace-nowrap"
-                >
-                  <span>{customerProfile ? 'Edit Profile' : 'Complete Profile'}</span>
-                  <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-                </button>
-                {!partnerDraft && (
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {onOpenOnboarding && (
+                <>
                   <button
                     type="button"
-                    onClick={() => onOpenOnboarding('salon_owner')}
-                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[#E4E4E7] bg-white px-4 py-2 text-xs font-semibold text-[#09090B] hover:bg-[#F4F4F5] whitespace-nowrap"
+                    onClick={() => onOpenOnboarding('customer')}
+                    className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[#09090B] px-4 py-2 text-xs font-semibold text-white hover:bg-[#27272A] whitespace-nowrap"
                   >
-                    <Scissors className="h-3.5 w-3.5" aria-hidden="true" />
-                    List a Salon
+                    <span>
+                      {customerProfile
+                        ? 'Edit Profile'
+                        : onboardingStatus === 'browsing'
+                          ? 'Finish Sign-Up'
+                          : 'Complete Profile'}
+                    </span>
+                    <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
                   </button>
-                )}
-              </div>
-            )}
+                  {!partnerDraft && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenOnboarding('salon_owner')}
+                      className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[#E4E4E7] bg-white px-4 py-2 text-xs font-semibold text-[#09090B] hover:bg-[#F4F4F5] whitespace-nowrap"
+                    >
+                      <Scissors className="h-3.5 w-3.5" aria-hidden="true" />
+                      List a Salon
+                    </button>
+                  )}
+                </>
+              )}
+              {(customerProfile || partnerDraft) && onSignOut && (
+                <button
+                  type="button"
+                  onClick={onSignOut}
+                  className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[#E4E4E7] bg-white px-3.5 py-2 text-xs font-semibold text-[#52525B] hover:bg-[#F4F4F5] hover:text-[#09090B] whitespace-nowrap"
+                >
+                  <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+                  Sign Out
+                </button>
+              )}
+            </div>
           </div>
 
           {/* Saved Grooming Profile */}

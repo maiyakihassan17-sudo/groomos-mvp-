@@ -633,16 +633,16 @@ export const BookQueueView: React.FC<BookQueueViewProps> = ({
               </div>
 
               {!customerProfile && onOpenOnboarding && (
-                <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] px-3.5 py-2.5 text-xs">
-                  <span className="text-[#71717A]">
-                    Save your contact &amp; touch-up cadence for faster re-booking.
+                <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#059669]/30 bg-[#059669]/5 px-3.5 py-2.5 text-xs">
+                  <span className="text-[#09090B]">
+                    Finish Sign-Up to save your contact, deposits, and touch-up reminders.
                   </span>
                   <button
                     type="button"
                     onClick={() => onOpenOnboarding('customer')}
-                    className="font-semibold text-[#09090B] underline underline-offset-2 whitespace-nowrap"
+                    className="inline-flex min-h-[34px] items-center rounded-lg bg-[#09090B] px-3 py-1.5 font-semibold text-white hover:bg-[#27272A] whitespace-nowrap"
                   >
-                    Complete profile
+                    Finish Sign-Up
                   </button>
                 </div>
               )}

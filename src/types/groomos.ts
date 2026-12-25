@@ -382,6 +382,8 @@ export interface SavedTryOnResult {
 
 export type UserRole = 'customer' | 'salon_owner';
 export type OnboardingTrack = 'customer' | 'salon_owner';
+export type OnboardingStatus = 'unset' | 'browsing' | 'completed';
+export type AuthContactChannel = 'phone' | 'email';
 export type VerificationStatus = 'draft' | 'pending_review' | 'verified' | 'suspended';
 export type PayoutStatus = 'payout_pending' | 'active' | 'hold';
 export type HairContext = 'men' | 'women' | 'unisex';

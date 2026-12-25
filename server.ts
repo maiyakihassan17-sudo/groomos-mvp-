@@ -39,11 +39,31 @@ import {
   customerOnboardingSchema,
   extractZodFieldErrors,
   koboToNaira,
+  mergeGuestSchema,
   nairaToKobo,
+  normalizeNigerianPhoneToE164,
+  otpRequestSchema,
+  otpVerifySchema,
   salonPartnerOnboardingSchema,
   serializePartnerToShopLocation,
   serviceUpsertRequestSchema,
 } from './src/utils/validationSchemas.ts';
+import {
+  mergeGuestOnboardingMemory,
+  normalizeContactKey,
+  sanitizeDisplayHandleFromName,
+  type ExistingAccountRecord,
+  type GuestMergeRecord,
+} from './src/utils/guestOnboarding.ts';
+import {
+  CATALOG_IMPORT_RESPONSE_JSON_SCHEMA,
+  CATALOG_IMPORT_SYSTEM_PROMPT,
+  CatalogImportRequestSchema,
+  CatalogImportResponseSchema,
+  buildCatalogUserPrompt,
+  finalizeImportedRows,
+  isValidSalonIdParam,
+} from './src/utils/catalogImport.ts';
 import type {
   CatalogServiceItem,
   CustomerPreferencesRecord,
@@ -133,16 +153,45 @@ const bookingIdempotency = new IdempotencyStore<Record<string, unknown>>(15 * 60
 const checkoutIdempotency = new IdempotencyStore<Record<string, unknown>>(15 * 60 * 1000);
 const onboardingIdempotency = new IdempotencyStore<Record<string, unknown>>(15 * 60 * 1000);
 const catalogIdempotency = new IdempotencyStore<Record<string, unknown>>(15 * 60 * 1000);
+const catalogImportIdempotency = new IdempotencyStore<Record<string, unknown>>(60 * 60 * 1000);
+const catalogImportLimiter = new SlidingWindowLimiter(10, 60 * 60 * 1000); // 10 smart imports / hour per caller
+const authIdempotency = new IdempotencyStore<Record<string, unknown>>(15 * 60 * 1000);
+const authLimiter = new SlidingWindowLimiter(12, 60 * 1000); // 12 OTP/auth requests / min per caller
 const slotLedger = new OptimisticSlotLedger();
 const chairRangeLedger = new ChairTimeRangeLedger();
 const webhookReplayGuard = new WebhookReplayGuard(24 * 60 * 60 * 1000);
 
-// In-memory persistence mirrors for Supabase tables (profiles, customer_preferences, salon_partners, chairs, services)
+// In-memory persistence mirrors for Supabase tables (profiles, customer_preferences, salon_partners, chairs, services, guest_merges)
 const customerProfiles = new Map<
   string,
   { profile: CustomerProfileRecord; preferences: CustomerPreferencesRecord }
 >();
 const salonPartners = new Map<string, SalonPartnerDraft>();
+const guestMerges = new Map<string, GuestMergeRecord>();
+const accountsByUserId = new Map<string, ExistingAccountRecord>();
+const accountIdByContact = new Map<string, string>();
+const sessionUserIdMap = new Map<string, string>();
+
+interface OtpChallengeRecord {
+  challengeId: string;
+  sessionId: string;
+  channel: 'phone' | 'email';
+  destination: string;
+  contactKey: string;
+  codeHash: string;
+  roleIntent: 'customer' | 'salon_owner';
+  attempts: number;
+  expiresAtMs: number;
+  consumed: boolean;
+}
+const otpChallenges = new Map<string, OtpChallengeRecord>();
+
+function hashOtpCode(code: string, challengeId: string): string {
+  return crypto
+    .createHmac('sha256', SESSION_SECRET)
+    .update(`${challengeId}:${code}`)
+    .digest('hex');
+}
 
 function hashPayload(value: unknown): string {
   return crypto.createHash('sha256').update(JSON.stringify(value ?? {})).digest('hex');
@@ -727,6 +776,320 @@ async function startServer() {
     res.status(204).end();
   });
 
+  // --- Auth, OTP, Idempotent Guest Merge & Sign-Out API ---
+
+  // Request a 6-digit OTP challenge (sandbox preview mode when no SMS/email provider is configured)
+  app.post('/api/auth/otp/request', requireSession, (req: AuthedRequest, res: Response) => {
+    const callerKey = getClientKey(req);
+    if (
+      !enforceRateLimit(
+        authLimiter,
+        callerKey,
+        res,
+        'Too many verification requests. Please wait a minute and retry.'
+      )
+    ) {
+      return;
+    }
+
+    const parsed = otpRequestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        code: 'VALIDATION_ERROR',
+        error: 'Enter a valid phone number or email address.',
+        fieldErrors: extractZodFieldErrors(parsed.error),
+      });
+      return;
+    }
+
+    const destination =
+      parsed.data.channel === 'phone'
+        ? normalizeNigerianPhoneToE164(parsed.data.destination)
+        : parsed.data.destination.trim().toLowerCase();
+    const contactKey = normalizeContactKey(destination);
+    const challengeId = `otp-${crypto.randomUUID()}`;
+    const code = String(crypto.randomInt(100000, 1000000));
+
+    otpChallenges.set(challengeId, {
+      challengeId,
+      sessionId: req.sessionId || '',
+      channel: parsed.data.channel,
+      destination,
+      contactKey,
+      codeHash: hashOtpCode(code, challengeId),
+      roleIntent: parsed.data.roleIntent,
+      attempts: 0,
+      expiresAtMs: Date.now() + 10 * 60 * 1000,
+      consumed: false,
+    });
+
+    const isExistingAccount = accountIdByContact.has(contactKey);
+    res.status(200).json({
+      challengeId,
+      channel: parsed.data.channel,
+      destination,
+      mode: 'sandbox',
+      expiresInSec: 600,
+      isExistingAccount,
+      // Returned strictly in sandbox/preview mode (no real SMS/email provider configured)
+      previewCode: IS_PROD && process.env.OTP_PROVIDER_CONFIGURED === 'true' ? undefined : code,
+    });
+  });
+
+  // Verify OTP challenge (constant-time hash comparison, max 5 attempts, resolves existing account collisions)
+  app.post('/api/auth/otp/verify', requireSession, (req: AuthedRequest, res: Response) => {
+    const callerKey = getClientKey(req);
+    if (
+      !enforceRateLimit(
+        authLimiter,
+        callerKey,
+        res,
+        'Too many verification attempts. Please wait a minute and retry.'
+      )
+    ) {
+      return;
+    }
+
+    const parsed = otpVerifySchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        code: 'VALIDATION_ERROR',
+        error: 'Enter the 6-digit verification code.',
+        fieldErrors: extractZodFieldErrors(parsed.error),
+      });
+      return;
+    }
+
+    const challenge = otpChallenges.get(parsed.data.challengeId);
+    if (!challenge || challenge.sessionId !== req.sessionId) {
+      res.status(404).json({ error: 'Verification code not found. Request a new code.' });
+      return;
+    }
+    if (challenge.consumed) {
+      res.status(409).json({ error: 'This code was already used. Request a new code.' });
+      return;
+    }
+    if (Date.now() > challenge.expiresAtMs) {
+      otpChallenges.delete(challenge.challengeId);
+      res.status(410).json({ error: 'Verification code expired. Request a new code.' });
+      return;
+    }
+    if (challenge.attempts >= 5) {
+      otpChallenges.delete(challenge.challengeId);
+      res.status(429).json({ error: 'Too many invalid attempts. Request a new code.' });
+      return;
+    }
+
+    challenge.attempts += 1;
+    const providedBuf = Buffer.from(hashOtpCode(parsed.data.code, challenge.challengeId), 'hex');
+    const expectedBuf = Buffer.from(challenge.codeHash, 'hex');
+    if (
+      providedBuf.length !== expectedBuf.length ||
+      !crypto.timingSafeEqual(providedBuf, expectedBuf)
+    ) {
+      res.status(400).json({
+        error: `Invalid code (${Math.max(0, 5 - challenge.attempts)} attempts left).`,
+      });
+      return;
+    }
+
+    challenge.consumed = true;
+    otpChallenges.delete(challenge.challengeId);
+
+    const existingUserId = accountIdByContact.get(challenge.contactKey);
+    const isExistingAccount = Boolean(existingUserId);
+    const userId = existingUserId || `usr-${crypto.randomUUID()}`;
+    const existingAccount = accountsByUserId.get(userId);
+    const sid = req.sessionId || 'anon';
+
+    const resolvedName =
+      existingAccount?.fullName || parsed.data.fullName?.trim() || 'GroomOS Member';
+    const resolvedHandle =
+      existingAccount?.displayHandle || sanitizeDisplayHandleFromName(resolvedName, userId);
+
+    const account: ExistingAccountRecord = {
+      userId,
+      role: existingAccount?.role || challenge.roleIntent,
+      fullName: resolvedName,
+      displayHandle: resolvedHandle,
+      phoneE164:
+        existingAccount?.phoneE164 ||
+        (challenge.channel === 'phone' ? challenge.destination : undefined),
+      email:
+        existingAccount?.email ||
+        (challenge.channel === 'email' ? challenge.destination : undefined),
+    };
+
+    accountsByUserId.set(userId, account);
+    accountIdByContact.set(challenge.contactKey, userId);
+    sessionUserIdMap.set(sid, userId);
+
+    const existingProfileEntry = customerProfiles.get(userId) ?? customerProfiles.get(sid);
+    const profile: CustomerProfileRecord = existingProfileEntry?.profile ?? {
+      id: userId,
+      role: account.role === 'salon_owner' ? 'salon_owner' : 'customer',
+      fullName: account.fullName,
+      displayHandle: account.displayHandle,
+      phoneE164: account.phoneE164,
+      email: account.email,
+      otpVerified: true,
+    };
+    const preferences: CustomerPreferencesRecord = existingProfileEntry?.preferences ?? {
+      hairContext: 'women',
+      hairTexture: '4C Coily',
+      budgetTier: 'mid',
+      touchupIntervalDays: 21,
+      touchupRemindersEnabled: true,
+      city: 'Abuja',
+      district: 'Wuse II',
+      locationConsent: false,
+    };
+
+    customerProfiles.set(userId, { profile: { ...profile, otpVerified: true }, preferences });
+    customerProfiles.set(sid, { profile: { ...profile, otpVerified: true }, preferences });
+
+    res.status(200).json({
+      verified: true,
+      authMode: 'sandbox',
+      isExistingAccount,
+      userId,
+      profile: { ...profile, otpVerified: true },
+      preferences,
+    });
+  });
+
+  // Idempotent guest onboarding merge (backed by guest_merges + Idempotency-Key)
+  app.post('/api/auth/merge-guest', requireSession, (req: AuthedRequest, res: Response) => {
+    const callerKey = getClientKey(req);
+    if (
+      !enforceRateLimit(
+        authLimiter,
+        callerKey,
+        res,
+        'Too many onboarding sync requests. Please pause a few seconds and retry.'
+      )
+    ) {
+      return;
+    }
+
+    const idem = checkIdempotency(authIdempotency, req.sessionId, req, res);
+    if (idem.handled) return;
+
+    const parsed = mergeGuestSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        code: 'VALIDATION_ERROR',
+        error: 'Could not merge onboarding draft. Please check the highlighted fields.',
+        fieldErrors: extractZodFieldErrors(parsed.error),
+      });
+      return;
+    }
+
+    const sid = req.sessionId || 'anon';
+    const data = parsed.data;
+    const contactKey = data.phoneE164
+      ? normalizeContactKey(data.phoneE164)
+      : data.email
+        ? normalizeContactKey(data.email)
+        : null;
+    const existingByContact = contactKey ? accountIdByContact.get(contactKey) : undefined;
+    const targetUserId = sessionUserIdMap.get(sid) || existingByContact || `usr-${sid}`;
+    sessionUserIdMap.set(sid, targetUserId);
+    if (contactKey && !existingByContact) {
+      accountIdByContact.set(contactKey, targetUserId);
+    }
+
+    const result = mergeGuestOnboardingMemory(
+      {
+        guestMerges,
+        profilesByUserId: customerProfiles,
+        salonsById: salonPartners,
+        accountsByUserId,
+      },
+      {
+        guestId: data.guestId,
+        targetUserId,
+        roleIntent: data.roleIntent,
+        fullName: data.fullName,
+        displayHandle: data.displayHandle,
+        phoneE164: data.phoneE164,
+        email: data.email,
+        city: data.city,
+        district: data.district,
+        hairContext: data.hairContext,
+        budgetTier: data.budgetTier,
+        touchupIntervalDays: data.touchupIntervalDays,
+        locationConsent: data.locationConsent,
+        draftSalon: data.draftSalon
+          ? {
+              ...data.draftSalon,
+              studioName: data.draftSalon.studioName || '',
+              contactPhoneE164: data.draftSalon.contactPhoneE164 || data.phoneE164 || '',
+              whatsappPhoneE164: data.draftSalon.whatsappPhoneE164 || data.phoneE164 || '',
+              category: data.draftSalon.category || data.hairContext,
+              city: data.draftSalon.city || data.city,
+              district: data.draftSalon.district || data.district || 'Wuse II',
+              addressLandmark: data.draftSalon.addressLandmark || '',
+              lat: data.draftSalon.lat ?? 9.0765,
+              lng: data.draftSalon.lng ?? 7.4759,
+            }
+          : null,
+      }
+    );
+
+    if (result.status === 'forbidden_guest_conflict') {
+      res.status(403).json({
+        code: 'GUEST_ID_CONFLICT',
+        error: 'This guest draft belongs to another account. Sign out and start fresh.',
+      });
+      return;
+    }
+
+    if (result.profile && result.preferences) {
+      customerProfiles.set(sid, {
+        profile: result.profile,
+        preferences: result.preferences,
+      });
+    }
+    if (result.salonDraft) {
+      void syncPartnerToSupabase(result.salonDraft);
+    }
+
+    const responsePayload = {
+      status: result.status,
+      userId: result.userId,
+      salonId: result.salonId,
+      keptExistingRole: result.keptExistingRole,
+      keptExistingSalon: result.keptExistingSalon,
+      profile: result.profile ?? null,
+      preferences: result.preferences ?? null,
+      salonDraft: result.salonDraft
+        ? (({ ownerSessionId: _omit, ...pub }) => pub)(result.salonDraft)
+        : null,
+    };
+
+    if (idem.key) {
+      authIdempotency.set(idem.key, responsePayload, Date.now(), idem.payloadHash);
+    }
+
+    res.status(200).json(responsePayload);
+  });
+
+  // Explicit sign-out: detach session identity so shared phones cannot read prior user data
+  app.post('/api/auth/sign-out', requireSession, (req: AuthedRequest, res: Response) => {
+    const sid = req.sessionId;
+    if (sid) {
+      sessionUserIdMap.delete(sid);
+      customerProfiles.delete(sid);
+      for (const [cid, challenge] of otpChallenges.entries()) {
+        if (challenge.sessionId === sid) {
+          otpChallenges.delete(cid);
+        }
+      }
+    }
+    res.status(200).json({ signedOut: true });
+  });
+
   // --- Onboarding, Partner Catalog & Nearby Salons API ---
 
   // Customer onboarding (saves profile + preferences, stamps location_consent_at server-side)
@@ -968,6 +1331,234 @@ async function startServer() {
     }
     res.status(200).json(responsePayload);
   });
+
+  // Draft-first Smart AI Services Catalog Import (text or EXIF-stripped menu photo)
+  app.post(
+    '/api/salons/:salonId/catalog-import',
+    requireSession,
+    async (req: AuthedRequest, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const salonId = String(req.params.salonId || '').trim();
+      if (!isValidSalonIdParam(salonId)) {
+        res.status(400).json({ error: 'INVALID_SALON_ID', message: 'Invalid studio ID.' });
+        return;
+      }
+
+      const rawIdemKey = req.header('Idempotency-Key')?.trim() || '';
+      if (rawIdemKey.length < 8 || rawIdemKey.length > 128) {
+        res.status(400).json({
+          error: 'MISSING_IDEMPOTENCY_KEY',
+          message: 'Please retry your import request.',
+        });
+        return;
+      }
+
+      // Verify ownership for persisted studio drafts; allow 'draft' solely for staged preview before Step 4 save
+      let salonCity = 'Abuja';
+      if (salonId !== 'draft') {
+        const salon = salonPartners.get(salonId);
+        if (!salon) {
+          res.status(404).json({ error: 'SALON_NOT_FOUND', message: 'Studio partner not found.' });
+          return;
+        }
+        if (salon.ownerSessionId && salon.ownerSessionId !== req.sessionId) {
+          res.status(403).json({
+            error: 'FORBIDDEN',
+            message: 'Not authorized to import services for this studio.',
+          });
+          return;
+        }
+        salonCity = salon.city || 'Abuja';
+      }
+
+      // Check idempotent replay cache before consuming rate limit / AI quota
+      const scopedIdemKey = `${req.sessionId || 'anon'}:${salonId}:${rawIdemKey}`;
+      const payloadHash = hashPayload(req.body);
+      const cached = catalogImportIdempotency.lookup(scopedIdemKey, payloadHash);
+      if (cached.status === 'hit') {
+        res.status(200).json(cached.value);
+        return;
+      }
+      if (cached.status === 'conflict') {
+        res.status(409).json({
+          error: 'IDEMPOTENCY_CONFLICT',
+          message: 'This import request conflicts with an earlier submission. Please try again.',
+        });
+        return;
+      }
+
+      const callerKey = getClientKey(req);
+      if (
+        !enforceRateLimit(
+          catalogImportLimiter,
+          callerKey,
+          res,
+          'Hourly smart import limit reached. Add services manually or try again shortly.'
+        ) ||
+        !enforceRateLimit(
+          aiDailyQuota,
+          callerKey,
+          res,
+          'Daily smart assistant limit reached. Add services manually or try again tomorrow.'
+        )
+      ) {
+        return;
+      }
+
+      const rawBody = req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const cleanedBody = {
+        ...rawBody,
+        image_base64:
+          typeof rawBody.image_base64 === 'string' && rawBody.image_base64.trim().length > 0
+            ? sanitizeBase64Image(rawBody.image_base64) ?? rawBody.image_base64.trim()
+            : undefined,
+      };
+
+      const parsed = CatalogImportRequestSchema.safeParse(cleanedBody);
+      if (!parsed.success) {
+        res.status(422).json({
+          error: 'VALIDATION_FAILED',
+          message: 'Paste price list text or upload a clear JPG, PNG, or WebP menu photo.',
+          issues: extractZodFieldErrors(parsed.error),
+        });
+        return;
+      }
+
+      const { source_text, image_base64, image_mime, default_deposit_bps } = parsed.data;
+      const city = parsed.data.default_city || salonCity;
+
+      const apiKey = process.env.GEMINI_API_KEY;
+      if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+        res.status(503).json({
+          error: 'AI_UNAVAILABLE',
+          message: 'Smart import is unavailable right now. Add services manually below.',
+        });
+        return;
+      }
+
+      const inputParts: Array<
+        | { type: 'text'; text: string }
+        | { type: 'image'; mime_type: 'image/jpeg' | 'image/png' | 'image/webp'; data: string }
+      > = [
+        {
+          type: 'text',
+          text: buildCatalogUserPrompt({
+            city,
+            defaultDepositBps: default_deposit_bps,
+            sourceText: source_text,
+          }),
+        },
+      ];
+      if (image_base64 && image_mime) {
+        inputParts.push({
+          type: 'image',
+          mime_type: image_mime,
+          data: image_base64,
+        });
+      }
+
+      let rawText: string | undefined;
+      try {
+        const ai = new GoogleGenAI({
+          apiKey,
+          httpOptions: { timeout: 20_000, headers: { 'User-Agent': 'aistudio-build' } },
+        });
+        // Zero retries so quota/timeout limits fail fast rather than stalling mobile onboarding
+        const interaction = await ai.interactions.create(
+          {
+            model: 'gemini-3.5-flash-lite',
+            system_instruction: CATALOG_IMPORT_SYSTEM_PROMPT,
+            input: inputParts,
+            generation_config: { thinking_level: 'minimal' },
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: CATALOG_IMPORT_RESPONSE_JSON_SCHEMA as unknown as Record<string, unknown>,
+            },
+            store: false,
+          },
+          {
+            maxRetries: 0,
+            timeout: 20_000,
+          }
+        );
+        rawText = interaction.output_text?.trim();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
+          res.status(429).json({
+            error: 'AI_QUOTA_LIMITED',
+            message: 'Smart import is busy. Add services manually or try again shortly.',
+          });
+          return;
+        }
+        if (
+          msg.toLowerCase().includes('timeout') ||
+          msg.toLowerCase().includes('aborted') ||
+          (err instanceof Error && err.name === 'AbortError')
+        ) {
+          res.status(504).json({
+            error: 'AI_TIMEOUT',
+            message: 'Reading your menu took too long. Try a shorter snippet or clearer photo.',
+          });
+          return;
+        }
+        console.error('catalog-import upstream error:', msg);
+        res.status(502).json({
+          error: 'AI_UPSTREAM_ERROR',
+          message: 'Could not read that menu right now. Add services manually or retry.',
+        });
+        return;
+      }
+
+      if (!rawText) {
+        res.status(502).json({
+          error: 'EMPTY_AI_RESPONSE',
+          message: 'No services were found. Try clearer text or a sharper menu photo.',
+        });
+        return;
+      }
+
+      let decoded: unknown;
+      try {
+        decoded = JSON.parse(rawText);
+      } catch {
+        res.status(502).json({
+          error: 'MALFORMED_AI_JSON',
+          message: 'Could not organize those menu lines cleanly. Try pasting fewer lines.',
+        });
+        return;
+      }
+
+      const candidateArray = Array.isArray(decoded)
+        ? decoded
+        : (decoded as { items?: unknown })?.items;
+
+      const validated = CatalogImportResponseSchema.safeParse({
+        items: candidateArray,
+        warnings: [],
+        source: image_base64 ? 'gemini_vision' : 'gemini_text',
+      });
+
+      if (!validated.success) {
+        res.status(422).json({
+          error: 'AI_SCHEMA_MISMATCH',
+          message: 'Some extracted lines were incomplete. Try a clearer menu or add rows manually.',
+        });
+        return;
+      }
+
+      const items = finalizeImportedRows(validated.data.items, default_deposit_bps);
+      const responsePayload: Record<string, unknown> = {
+        salon_id: salonId,
+        source: validated.data.source,
+        items,
+      };
+      catalogImportIdempotency.set(scopedIdemKey, responsePayload, Date.now(), payloadHash);
+
+      res.status(200).json(responsePayload);
+    }
+  );
 
   // Public verified partners + owner's own drafts
   app.get('/api/partners', optionalSession, (req: AuthedRequest, res: Response) => {

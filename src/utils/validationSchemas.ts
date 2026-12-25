@@ -480,3 +480,110 @@ export function extractZodFieldErrors(error: z.ZodError): Record<string, string>
   }
   return map;
 }
+
+const normalizedPhoneField = z
+  .string()
+  .trim()
+  .transform((v) => normalizeNigerianPhoneToE164(v))
+  .refine((v) => E164_REGEX.test(v), 'Enter a valid phone number (e.g. 08031234567 or +2348031234567)');
+
+export const otpRequestSchema = z
+  .object({
+    channel: z.enum(['phone', 'email']),
+    destination: z.string().trim().min(5, 'Enter your phone number or email address').max(254),
+    roleIntent: z.enum(['customer', 'salon_owner']).default('customer'),
+  })
+  .superRefine((val, ctx) => {
+    if (val.channel === 'phone') {
+      const norm = normalizeNigerianPhoneToE164(val.destination);
+      if (!E164_REGEX.test(norm)) {
+        ctx.addIssue({
+          code: 'custom',
+          message: 'Enter a valid Nigerian or international phone number.',
+          path: ['destination'],
+        });
+      }
+    } else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(val.destination)) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'Enter a valid email address.',
+        path: ['destination'],
+      });
+    }
+  });
+
+export const otpVerifySchema = z.object({
+  challengeId: z.string().trim().min(4).max(120),
+  code: z
+    .string()
+    .trim()
+    .regex(/^\d{6}$/, 'Enter the 6-digit verification code'),
+  fullName: z.string().trim().max(80).optional(),
+  roleIntent: z.enum(['customer', 'salon_owner']).default('customer'),
+});
+
+export const mergeGuestSchema = z.object({
+  guestId: z.string().uuid('Valid guest ID is required'),
+  roleIntent: z.enum(['customer', 'salon_owner', 'admin']).default('customer'),
+  fullName: z.string().trim().max(80).optional(),
+  displayHandle: z.string().trim().max(24).optional(),
+  phoneE164: normalizedPhoneField.optional().or(z.literal('')).transform((v) => v || undefined),
+  email: z.string().trim().email().max(254).optional().or(z.literal('')).transform((v) => v || undefined),
+  city: z.string().trim().min(2).max(60).default('Abuja'),
+  district: z.string().trim().min(2).max(60).optional(),
+  hairContext: z.enum(['men', 'women', 'unisex']).default('women'),
+  budgetTier: z.enum(['value', 'mid', 'premium']).default('mid'),
+  touchupIntervalDays: z.number().int().min(7).max(90).nullable().optional(),
+  locationConsent: z.boolean().default(false),
+  draftSalon: z
+    .object({
+      studioName: z.string().trim().max(100).optional(),
+      cacNote: z.string().trim().max(80).optional(),
+      contactPhoneE164: z.string().trim().max(24).optional(),
+      whatsappPhoneE164: z.string().trim().max(24).optional(),
+      category: z.enum(['men', 'women', 'unisex']).optional(),
+      city: z.string().trim().max(60).optional(),
+      district: z.string().trim().max(60).optional(),
+      addressLandmark: z.string().trim().max(180).optional(),
+      lat: z.number().finite().min(-90).max(90).optional(),
+      lng: z.number().finite().min(-180).max(180).optional(),
+      openingHours: openingHoursSchema.optional(),
+      cancellationPolicy: z.string().trim().max(300).optional(),
+      payoutBankName: z.string().trim().max(60).optional(),
+      payoutAccountLast4: z.string().trim().regex(/^\d{4}$/).optional().or(z.literal('')).transform((v) => v || undefined),
+      chairs: z
+        .array(
+          z.object({
+            id: z.string().trim().min(1).max(64),
+            label: z.string().trim().min(1).max(50),
+            stylistName: z.string().trim().max(60),
+            isActive: z.boolean(),
+            sortOrder: z.number().int().min(0),
+          })
+        )
+        .max(20)
+        .optional(),
+      services: z
+        .array(
+          z.object({
+            id: z.string().trim().min(1).max(64),
+            name: z.string().trim().min(2).max(80),
+            category: z.string().trim().min(2).max(40),
+            styleTags: z.array(z.string().trim().max(40)).max(8).default([]),
+            durationMinutes: z.number().int().min(10).max(480),
+            priceKobo: z.number().int().min(0).max(100_000_000),
+            depositBps: z.number().int().min(0).max(10000).default(3000),
+            walkInAllowed: z.boolean().default(true),
+            chairId: z.string().trim().max(64).nullable().optional(),
+            aftercareNote: z.string().trim().max(200).optional(),
+            isActive: z.boolean().default(true),
+            sortOrder: z.number().int().min(0).default(0),
+          })
+        )
+        .max(40)
+        .optional(),
+    })
+    .nullable()
+    .optional(),
+});
+
