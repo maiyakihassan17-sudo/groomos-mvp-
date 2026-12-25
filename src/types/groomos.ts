@@ -222,7 +222,11 @@ export interface ToastMessage {
   tone?: 'emerald' | 'amber' | 'cobalt' | 'obsidian';
 }
 
-export type ScanSubMode = 'face-shape' | 'virtual-tryon';
+export type ScanSubMode =
+  | 'verified-looks'
+  | 'reverse-match'
+  | 'face-shape'
+  | 'virtual-tryon';
 
 export interface StylePresetItem {
   id: string;

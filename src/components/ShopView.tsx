@@ -111,7 +111,7 @@ export const ShopView: React.FC<ShopViewProps> = ({
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <p className="text-xs font-medium text-[#71717A]">
-            Abuja Marketplace · Same-Day Courier Dispatch
+            GroomOS Marketplace · Same-Day Courier Dispatch
           </p>
           <h1 id="shop-heading" className="mt-1 text-2xl sm:text-3xl font-bold text-[#09090B]">
             Wigs, Attachments &amp; Grooming

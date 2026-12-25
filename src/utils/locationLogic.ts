@@ -158,15 +158,115 @@ export function resolveUserAreaByText(query: string): UserLocationContext | null
   };
 }
 
+export const MAX_SAME_CITY_RADIUS_KM = 25;
+
+export function resolveActiveCityName(
+  userLocation: UserLocationContext
+): 'Abuja' | 'Lagos' | 'Port Harcourt' {
+  if (
+    userLocation.city === 'Abuja' ||
+    userLocation.city === 'Lagos' ||
+    userLocation.city === 'Port Harcourt'
+  ) {
+    return userLocation.city;
+  }
+  return resolveNearestDistrict(userLocation.lat, userLocation.lng).city;
+}
+
+export function filterLocationsForUserCity(
+  locations: ShopLocation[],
+  userLocation: UserLocationContext,
+  maxRadiusKm = MAX_SAME_CITY_RADIUS_KM
+): ShopLocation[] {
+  const activeCity = resolveActiveCityName(userLocation);
+  return locations.filter((shop) => {
+    const shopCity = shop.city ?? resolveNearestDistrict(shop.lat, shop.lng).city;
+    if (shopCity.toLowerCase() !== activeCity.toLowerCase()) {
+      return false;
+    }
+    const distanceKm = haversineDistanceKm(
+      userLocation.lat,
+      userLocation.lng,
+      shop.lat,
+      shop.lng
+    );
+    return distanceKm <= maxRadiusKm;
+  });
+}
+
+export interface AllInPriceEstimate {
+  baseInstallNgn: number;
+  extensionsNgn: number;
+  washPrepNgn: number;
+  totalAllInNgn: number;
+  deposit30PctNgn: number;
+  packsRequired: number;
+  includesLabel: string;
+}
+
+export function computeAllInEstimate(
+  baseInstallNgn: number,
+  serviceName: string
+): AllInPriceEstimate {
+  const lower = serviceName.toLowerCase();
+  const safeBase = Math.max(0, Math.round(baseInstallNgn));
+  let extensionsNgn = 0;
+  let washPrepNgn = 0;
+  let packsRequired = 0;
+  let includesLabel = 'Base cut + finish';
+
+  if (lower.includes('knotless') || lower.includes('boho') || lower.includes('braid')) {
+    packsRequired = lower.includes('boho') ? 4 : 3;
+    extensionsNgn = packsRequired * 2500;
+    washPrepNgn = 3000;
+    includesLabel = `Install + ${packsRequired} packs hair est. + wash/prep`;
+  } else if (lower.includes('cornrow') || lower.includes('stitch')) {
+    packsRequired = lower.includes('all-back') ? 1 : 2;
+    extensionsNgn = packsRequired * 2500;
+    washPrepNgn = 2500;
+    includesLabel = `Install + ${packsRequired} pack hair est. + scalp prep`;
+  } else if (lower.includes('wig') || lower.includes('lace') || lower.includes('frontal')) {
+    packsRequired = 0;
+    extensionsNgn = 0;
+    washPrepNgn = 3500;
+    includesLabel = 'Melt install + braid-down + wash/prep';
+  } else if (lower.includes('loc') || lower.includes('retwist')) {
+    packsRequired = 0;
+    extensionsNgn = 0;
+    washPrepNgn = 2500;
+    includesLabel = 'Clarifying wash + root retwist + dry';
+  } else {
+    washPrepNgn = 1000;
+    includesLabel = 'Precision cut + wash & hot towel finish';
+  }
+
+  const totalAllInNgn = safeBase + extensionsNgn + washPrepNgn;
+  const deposit30PctNgn = Math.round((totalAllInNgn * 0.3) / 500) * 500;
+
+  return {
+    baseInstallNgn: safeBase,
+    extensionsNgn,
+    washPrepNgn,
+    totalAllInNgn,
+    deposit30PctNgn,
+    packsRequired,
+    includesLabel,
+  };
+}
+
 export function rankSalonsForStyle(
   locations: ShopLocation[],
   styleTag: string,
   userLocation: UserLocationContext,
-  limit = 2
+  limit = 2,
+  maxRadiusKm = MAX_SAME_CITY_RADIUS_KM
 ): RankedSalonMatch[] {
   const target = (styleTag || '').trim().toLowerCase();
+  // Strict geo boundary: never recommend a studio 434 km away in another city!
+  const localPool = filterLocationsForUserCity(locations, userLocation, maxRadiusKm);
+  if (localPool.length === 0) return [];
 
-  const scored: RankedSalonMatch[] = locations.map((shop) => {
+  const scored: RankedSalonMatch[] = localPool.map((shop) => {
     const matchedService =
       shop.services.find((s) => s.styleTag.toLowerCase() === target) ||
       shop.services.find(
@@ -174,7 +274,8 @@ export function rankSalonsForStyle(
           target.length > 0 &&
           (s.styleTag.toLowerCase().includes(target) ||
             target.includes(s.styleTag.toLowerCase()) ||
-            s.name.toLowerCase().includes(target))
+            s.name.toLowerCase().includes(target) ||
+            target.split(/\s+/).some((w) => w.length >= 4 && s.name.toLowerCase().includes(w)))
       );
 
     const hasVerifiedTag =
@@ -193,12 +294,13 @@ export function rankSalonsForStyle(
     );
     const travelMin = estimateTravelMinutes(distanceKm);
     const fallbackService = shop.services[0];
+    const resolvedService = matchedService ?? fallbackService;
 
     return {
       shop,
-      matchedServiceId: matchedService?.id ?? fallbackService.id,
-      matchedServiceName: matchedService?.name ?? fallbackService.name,
-      startingPriceNgn: matchedService?.priceNgn ?? shop.startingPriceNgn,
+      matchedServiceId: resolvedService.id,
+      matchedServiceName: resolvedService.name,
+      startingPriceNgn: resolvedService.priceNgn,
       distanceKm,
       travelMin,
       isSpecialtyMatch,

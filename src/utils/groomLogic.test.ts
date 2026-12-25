@@ -232,7 +232,7 @@ test('matchSponsoredAdForScan returns active gender-matched ad and respects paus
   assert.equal(adWomen?.brandName, 'Darling Nigeria');
 
   const adMen = matchSponsoredAdForScan(INITIAL_AD_CAMPAIGNS, 'men', 'Square');
-  assert.equal(adMen?.brandName, 'Abuja Beard Co.');
+  assert.equal(adMen?.brandName, 'Crown Beard Co.');
 
   const paused = INITIAL_AD_CAMPAIGNS.map((c) =>
     c.id === 'ad-darling-braids' ? { ...c, active: false } : c
@@ -399,7 +399,7 @@ test('shareAndRetention helpers build commitment tiers, Barber Receipt, Ask a Fr
   assert.ok(buildAskFriendWhatsAppUrl(bonus, 'Oval', 'manual').startsWith('https://wa.me/?text='));
 
   const looksW = buildVerifiedLookExamples('women', ABUJA_LOCATIONS);
-  assert.equal(looksW.length, 3);
+  assert.ok(looksW.length >= 3 && looksW.length <= 6);
   assert.ok(looksW.every((l) => l.shopId && l.serviceId && l.image.startsWith('/src/assets/images/')));
 });
 

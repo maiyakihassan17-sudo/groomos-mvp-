@@ -47,6 +47,7 @@ import {
 import {
   buildBonusFaceShapeStyles,
   rankSalonsForStyle,
+  resolveActiveCityName,
 } from '../utils/locationLogic';
 import {
   assignCommitmentTier,
@@ -113,6 +114,7 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
   onShopCategory,
   onNotify,
 }) => {
+  const activeCity = resolveActiveCityName(userLocation);
   const [selfieSlot, setSelfieSlot] = useState<ImageSlotState | null>(null);
   const [referenceSlot, setReferenceSlot] = useState<ImageSlotState | null>(null);
   const [manualFaceOverride, setManualFaceOverride] = useState<FaceShape | 'auto'>('auto');
@@ -1237,7 +1239,7 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
                 <div>
                   <div className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-[#F4F4F5]">
                     <h3 className="text-sm font-semibold text-[#09090B]">
-                      Abuja hair care &amp; grow-out
+                      {activeCity} hair care &amp; grow-out
                     </h3>
                     <span className="font-mono text-xs font-medium text-[#059669] tabular-nums">
                       {activeStyleOption.fitAndCare.hairCareRoutine.expectedLifespan}
@@ -1555,7 +1557,7 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
                   Kit to keep {activeStyleOption.name} fresh
                 </h3>
                 <p className="mt-0.5 text-xs text-[#71717A]">
-                  Jump straight to verified Abuja stockists.
+                  Jump straight to verified {activeCity} stockists.
                 </p>
               </div>
 
@@ -1593,12 +1595,12 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
                   Verified Look Examples
                 </h3>
                 <p className="text-xs text-[#71717A]">
-                  Recent Abuja studio finishes with 1-tap booking
+                  Recent {activeCity} studio finishes with 1-tap booking
                 </p>
               </div>
             </div>
             <div className="flex gap-3 overflow-x-auto snap-x snap-mandatory pb-1 sm:grid sm:grid-cols-3 sm:overflow-visible">
-              {buildVerifiedLookExamples(savedTryOn.gender, locations).map((look) => (
+              {buildVerifiedLookExamples(savedTryOn.gender, locations, userLocation).map((look) => (
                 <article
                   key={look.id}
                   className="snap-start shrink-0 w-[76%] sm:w-auto rounded-2xl border border-[#E4E4E7] bg-white overflow-hidden flex flex-col justify-between"

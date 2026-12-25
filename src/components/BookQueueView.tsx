@@ -402,7 +402,8 @@ export const BookQueueView: React.FC<BookQueueViewProps> = ({
                 {activeTicket.queueCode}
               </h2>
               <p className="mt-1 text-sm text-[#71717A]">
-                {activeTicket.shopName} · {activeTicket.district}, Abuja
+                {activeTicket.shopName} · {activeTicket.district},{' '}
+                {locations.find((l) => l.id === activeTicket.shopId)?.city ?? 'Abuja'}
               </p>
               <p className="mt-0.5 text-xs text-[#71717A] tabular-nums">
                 Issued {new Date(activeTicket.createdAtIso).toLocaleString('en-NG')}

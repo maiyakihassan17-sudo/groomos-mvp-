@@ -5,6 +5,7 @@ import {
   Camera,
   Check,
   MapPin,
+  MessageCircle,
   RefreshCw,
   RotateCcw,
   ShieldCheck,
@@ -41,13 +42,19 @@ import {
   formatStepIndex,
   sanitizeConsumerMessage,
 } from '../utils/formatters';
-import { rankSalonsForStyle } from '../utils/locationLogic';
-import { buildVerifiedLookExamples } from '../utils/shareAndRetention';
+import {
+  computeAllInEstimate,
+  rankSalonsForStyle,
+  resolveActiveCityName,
+} from '../utils/locationLogic';
+import { buildWhatsAppBookingQuoteUrl } from '../utils/shareAndRetention';
 import { apiFetch } from '../utils/apiClient';
 import { trackEvent } from '../utils/telemetry';
 import { captureVideoFrameToJpeg, compressFileToJpeg } from '../utils/imageUtils';
 import { TryOnStyleView } from './TryOnStyleView';
 import { LocationContextBar } from './LocationContextBar';
+import { VerifiedLooksHome } from './VerifiedLooksHome';
+import { ReverseStyleMatchView } from './ReverseStyleMatchView';
 
 interface StyleScanViewProps {
   subMode: ScanSubMode;
@@ -394,6 +401,7 @@ export const StyleScanView: React.FC<StyleScanViewProps> = ({
     : analyzeFaceAndGoal(gender, faceShape, hairGoal);
   const isVisionScan = activeAnalysis.source === 'gemini' && typeof activeAnalysis.confidence === 'number';
 
+  const activeCity = resolveActiveCityName(userLocation);
   const activePortrait = savedScan?.previewDataUrl ?? sampleAsset.image;
   const sponsoredAd = matchSponsoredAdForScan(
     campaigns,
@@ -404,48 +412,46 @@ export const StyleScanView: React.FC<StyleScanViewProps> = ({
   return (
     <section aria-labelledby="scan-heading" className="space-y-6">
       {/* Sub-Mode Toggle & Gender Track */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E4E4E7] pb-4">
+      <div className="flex flex-col gap-2.5 border-b border-[#E4E4E7] pb-4 sm:flex-row sm:items-center sm:justify-between">
         <div
           role="tablist"
-          aria-label="Style Scan mode"
-          className="inline-flex w-full sm:w-fit items-center rounded-xl border border-[#E4E4E7] bg-[#F4F4F5] p-1"
+          aria-label="Explore mode"
+          className="flex w-full sm:w-fit items-center gap-1 overflow-x-auto rounded-xl border border-[#E4E4E7] bg-[#F4F4F5] p-1"
         >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={subMode === 'face-shape'}
-            onClick={() => {
-              cancelInFlight();
-              setIsAnalyzing(false);
-              onChangeSubMode('face-shape');
-            }}
-            className={`flex-1 sm:flex-none min-h-[40px] rounded-lg px-3.5 py-2 text-xs sm:text-sm font-medium transition-colors whitespace-nowrap ${
-              subMode === 'face-shape'
-                ? 'bg-white text-[#09090B] shadow-sm'
-                : 'text-[#71717A] hover:text-[#09090B]'
-            }`}
-          >
-            Face-Shape Scan
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={subMode === 'virtual-tryon'}
-            onClick={() => {
-              cancelInFlight();
-              stopCameraStream();
-              setIsCameraOpen(false);
-              setIsAnalyzing(false);
-              onChangeSubMode('virtual-tryon');
-            }}
-            className={`flex-1 sm:flex-none min-h-[40px] rounded-lg px-3.5 py-2 text-xs sm:text-sm font-medium transition-colors whitespace-nowrap ${
-              subMode === 'virtual-tryon'
-                ? 'bg-white text-[#09090B] shadow-sm'
-                : 'text-[#71717A] hover:text-[#09090B]'
-            }`}
-          >
-            Try On a Style
-          </button>
+          {(
+            [
+              { id: 'verified-looks', label: 'Verified' },
+              { id: 'reverse-match', label: 'Screenshot' },
+              { id: 'face-shape', label: 'Face Guide' },
+              { id: 'virtual-tryon', label: 'Try On' },
+            ] as Array<{ id: ScanSubMode; label: string }>
+          ).map((tab) => {
+            const active = subMode === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => {
+                  cancelInFlight();
+                  if (tab.id !== 'face-shape') {
+                    stopCameraStream();
+                    setIsCameraOpen(false);
+                  }
+                  setIsAnalyzing(false);
+                  onChangeSubMode(tab.id);
+                }}
+                className={`min-h-[38px] flex-1 sm:flex-none shrink-0 rounded-lg px-2.5 sm:px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                  active
+                    ? 'bg-white text-[#09090B] shadow-sm'
+                    : 'text-[#71717A] hover:text-[#09090B]'
+                }`}
+              >
+                {tab.label}
+              </button>
+            );
+          })}
         </div>
 
         <div
@@ -465,7 +471,7 @@ export const StyleScanView: React.FC<StyleScanViewProps> = ({
               setPhotoImgFailed(false);
             }}
             aria-pressed={gender === 'women'}
-            className={`min-h-[40px] rounded-lg px-4 py-2 text-xs sm:text-sm font-medium transition-colors whitespace-nowrap ${
+            className={`min-h-[38px] rounded-lg px-4 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
               gender === 'women'
                 ? 'bg-white text-[#09090B] shadow-sm'
                 : 'text-[#71717A] hover:text-[#09090B]'
@@ -485,7 +491,7 @@ export const StyleScanView: React.FC<StyleScanViewProps> = ({
               setPhotoImgFailed(false);
             }}
             aria-pressed={gender === 'men'}
-            className={`min-h-[40px] rounded-lg px-4 py-2 text-xs sm:text-sm font-medium transition-colors whitespace-nowrap ${
+            className={`min-h-[38px] rounded-lg px-4 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
               gender === 'men'
                 ? 'bg-white text-[#09090B] shadow-sm'
                 : 'text-[#71717A] hover:text-[#09090B]'
@@ -498,21 +504,54 @@ export const StyleScanView: React.FC<StyleScanViewProps> = ({
 
       {/* Compact Page Intro */}
       <div className="max-w-2xl">
-        <p className="text-xs font-medium text-[#71717A]">Abuja grooming intelligence</p>
+        <p className="text-xs font-medium text-[#71717A]">{activeCity} verified grooming</p>
         <h1
           id="scan-heading"
           className="mt-1 text-2xl sm:text-3xl font-bold text-[#09090B] text-balance"
         >
-          {subMode === 'face-shape' ? 'Face-Shape & Style Match' : 'Try On Any Hairstyle'}
+          {subMode === 'verified-looks'
+            ? `Book Verified Looks in ${activeCity}`
+            : subMode === 'reverse-match'
+            ? 'Screenshot-to-Book'
+            : subMode === 'face-shape'
+            ? 'Face-Shape Guide'
+            : 'Try On Any Hairstyle'}
         </h1>
         <p className="mt-1.5 text-sm leading-relaxed text-[#71717A]">
-          {subMode === 'face-shape'
-            ? 'Scan a portrait for jawline and hairline proportions, or pick your shape manually to match verified Abuja studios.'
-            : 'Pair a portrait with a style reference to get honest stylist notes and an Abuja hair care guide.'}
+          {subMode === 'verified-looks'
+            ? `Real ${activeCity} studios with transparent all-in ₦ pricing, live wait times, and deposit-locked chairs.`
+            : subMode === 'reverse-match'
+            ? `Upload an IG or TikTok hairstyle screenshot to see realistic hair packs, all-in ${activeCity} pricing, and nearby studios.`
+            : subMode === 'face-shape'
+            ? `Optional portrait scan or manual shape pick matched to verified ${activeCity} studios within 25 km.`
+            : `Pair a portrait with a style reference to get honest stylist notes and a ${activeCity} hair care guide.`}
         </p>
       </div>
 
-      {subMode === 'virtual-tryon' ? (
+      {subMode === 'verified-looks' ? (
+        <VerifiedLooksHome
+          gender={gender}
+          faceShape={faceShape}
+          locations={locations}
+          userLocation={userLocation}
+          onChangeLocation={onChangeLocation}
+          campaigns={campaigns}
+          onBookStyleHere={onBookStyleHere}
+          onShopStyleNeeds={onShopStyleNeeds}
+          onOpenReverseMatch={() => onChangeSubMode('reverse-match')}
+          onOpenFaceShapeGuide={() => onChangeSubMode('face-shape')}
+          onSponsoredClick={onSponsoredClick}
+        />
+      ) : subMode === 'reverse-match' ? (
+        <ReverseStyleMatchView
+          gender={gender}
+          userLocation={userLocation}
+          onChangeLocation={onChangeLocation}
+          onBookStyleHere={onBookStyleHere}
+          onShopStyleNeeds={onShopStyleNeeds}
+          onNotify={onNotify}
+        />
+      ) : subMode === 'virtual-tryon' ? (
         <TryOnStyleView
           gender={gender}
           locations={locations}
@@ -934,13 +973,13 @@ export const StyleScanView: React.FC<StyleScanViewProps> = ({
                     compact
                   />
 
-                  {/* 3 Tailored Abuja Style Matches — Ranked Nearby Studio + Single Primary CTA */}
+                  {/* 3 Tailored Local Style Matches — Single-Source Studio Pricing + WhatsApp Quote */}
                   <div>
                     <div className="flex items-center justify-between mb-2">
                       <h3 className="text-sm font-semibold text-[#09090B]">
-                        Matched Abuja styles
+                        Matched {activeCity} styles
                       </h3>
-                      <span className="text-xs text-[#71717A]">Local ₦ pricing</span>
+                      <span className="text-xs text-[#71717A]">All-in ₦ estimates</span>
                     </div>
 
                     <div className="divide-y divide-[#F4F4F5]">
@@ -951,6 +990,26 @@ export const StyleScanView: React.FC<StyleScanViewProps> = ({
                           userLocation,
                           1
                         )[0];
+                        const authoritativeBaseNgn = closest ? closest.startingPriceNgn : null;
+                        const allIn =
+                          authoritativeBaseNgn !== null
+                            ? computeAllInEstimate(authoritativeBaseNgn, closest.matchedServiceName)
+                            : null;
+                        const quoteUrl =
+                          closest && allIn
+                            ? buildWhatsAppBookingQuoteUrl({
+                                studioName: closest.shop.name,
+                                city: closest.shop.city ?? activeCity,
+                                district: closest.shop.district,
+                                serviceName: closest.matchedServiceName,
+                                basePriceNgn: closest.startingPriceNgn,
+                                allInPriceNgn: allIn.totalAllInNgn,
+                                depositNgn: allIn.deposit30PctNgn,
+                                includesLabel: allIn.includesLabel,
+                                waitLabel: closest.shop.waitLabel,
+                              })
+                            : null;
+
                         return (
                           <article key={rec.id} className="py-4 first:pt-2 last:pb-1 space-y-2.5">
                             <div className="flex items-start justify-between gap-4">
@@ -971,8 +1030,10 @@ export const StyleScanView: React.FC<StyleScanViewProps> = ({
                               </div>
 
                               <div className="text-right shrink-0">
-                                <div className="text-sm font-semibold text-[#09090B] tabular-nums">
-                                  {rec.priceLabel}
+                                <div className="text-sm font-semibold text-[#09090B] tabular-nums whitespace-nowrap">
+                                  {authoritativeBaseNgn !== null
+                                    ? formatNaira(authoritativeBaseNgn)
+                                    : rec.priceLabel}
                                 </div>
                                 <div className="mt-0.5 text-xs text-[#71717A] tabular-nums whitespace-nowrap">
                                   {formatDurationLabel(rec.durationLabel)}
@@ -980,8 +1041,8 @@ export const StyleScanView: React.FC<StyleScanViewProps> = ({
                               </div>
                             </div>
 
-                            {closest && (
-                              <div className="flex items-center justify-between gap-2 rounded-xl border border-[#F4F4F5] bg-[#FAFAFA] px-3 py-2 text-[11px]">
+                            {closest && allIn ? (
+                              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#F4F4F5] bg-[#FAFAFA] px-3 py-2 text-[11px]">
                                 <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 min-w-0">
                                   <span className="font-semibold text-[#09090B]">
                                     {closest.shop.name}
@@ -993,19 +1054,31 @@ export const StyleScanView: React.FC<StyleScanViewProps> = ({
                                   {closest.isSpecialtyMatch && (
                                     <>
                                       <span className="text-[#D4D4D8]">·</span>
-                                      <span className="font-medium text-[#059669] whitespace-nowrap">Specialty</span>
+                                      <span className="font-medium text-[#059669] whitespace-nowrap">
+                                        Specialty
+                                      </span>
                                     </>
                                   )}
                                 </div>
-                                {formatNaira(closest.startingPriceNgn) !== rec.priceLabel && (
-                                  <span className="font-semibold text-[#09090B] tabular-nums shrink-0 whitespace-nowrap">
-                                    From {formatNaira(closest.startingPriceNgn)}
-                                  </span>
-                                )}
+                                <span className="font-medium text-[#52525B] tabular-nums shrink-0 whitespace-nowrap">
+                                  Est. all-in {formatNaira(allIn.totalAllInNgn)}
+                                </span>
                               </div>
+                            ) : (
+                              <p className="rounded-xl border border-[#F4F4F5] bg-[#FAFAFA] px-3 py-2 text-[11px] text-[#71717A]">
+                                No verified studio within 25 km of {activeCity} yet — try{' '}
+                                <button
+                                  type="button"
+                                  onClick={() => onChangeSubMode('reverse-match')}
+                                  className="underline font-medium text-[#09090B]"
+                                >
+                                  Screenshot-to-Book
+                                </button>{' '}
+                                for an estimate.
+                              </p>
                             )}
 
-                            <div className="flex flex-wrap items-center gap-2.5">
+                            <div className="flex flex-wrap items-center gap-2">
                               <button
                                 type="button"
                                 onClick={() =>
@@ -1017,15 +1090,31 @@ export const StyleScanView: React.FC<StyleScanViewProps> = ({
                                       )
                                     : onFindStylists(rec.styleTag)
                                 }
-                                className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-[#09090B] px-4 py-2 text-xs font-medium text-white hover:bg-[#27272A] transition-colors whitespace-nowrap"
+                                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-[#09090B] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#27272A] transition-colors whitespace-nowrap"
                               >
                                 <MapPin className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                                <span>Book This Style Here</span>
+                                <span>
+                                  {closest ? 'Book This Style Here' : 'Browse Nearby Map'}
+                                </span>
                               </button>
+                              {quoteUrl && (
+                                <a
+                                  href={quoteUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-[#E4E4E7] bg-white px-3 py-2 text-xs font-medium text-[#09090B] hover:border-[#09090B] transition-colors whitespace-nowrap"
+                                >
+                                  <MessageCircle
+                                    className="h-3.5 w-3.5 shrink-0 text-[#059669]"
+                                    aria-hidden="true"
+                                  />
+                                  <span>WhatsApp Quote</span>
+                                </a>
+                              )}
                               <button
                                 type="button"
                                 onClick={() => onShopStyleNeeds(rec.shopCategory, rec.styleTag)}
-                                className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl px-2.5 py-2 text-xs font-medium text-[#52525B] hover:text-[#09090B] hover:bg-[#F4F4F5] transition-colors whitespace-nowrap"
+                                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl px-2.5 py-2 text-xs font-medium text-[#52525B] hover:text-[#09090B] hover:bg-[#F4F4F5] transition-colors whitespace-nowrap"
                               >
                                 <ShoppingBag className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                                 <span>Care &amp; Kit</span>
@@ -1038,71 +1127,6 @@ export const StyleScanView: React.FC<StyleScanViewProps> = ({
                   </div>
                 </div>
               )}
-            </div>
-          </div>
-
-          {/* Verified Look Examples Strip */}
-          <div className="space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <div>
-                <h2 className="text-sm font-semibold text-[#09090B]">
-                  Verified Look Examples
-                </h2>
-                <p className="text-xs text-[#71717A]">
-                  Recent Abuja studio finishes with 1-tap booking
-                </p>
-              </div>
-              <span className="text-[11px] font-medium text-[#71717A] tabular-nums">
-                {gender === 'women' ? 'Women' : 'Men'}
-              </span>
-            </div>
-
-            <div className="flex gap-3 overflow-x-auto snap-x snap-mandatory pb-1 sm:grid sm:grid-cols-3 sm:overflow-visible">
-              {buildVerifiedLookExamples(gender, locations).map((look) => (
-                <article
-                  key={look.id}
-                  className="snap-start shrink-0 w-[76%] sm:w-auto rounded-2xl border border-[#E4E4E7] bg-white overflow-hidden flex flex-col justify-between"
-                >
-                  <div>
-                    <div className="aspect-[4/3] bg-[#F4F4F5] overflow-hidden">
-                      <img
-                        src={look.image}
-                        alt={`${look.styleName} at ${look.studioName}`}
-                        referrerPolicy="no-referrer"
-                        className="h-full w-full object-cover object-top"
-                      />
-                    </div>
-                    <div className="p-3.5 space-y-1">
-                      <p className="text-[11px] text-[#71717A] truncate">
-                        {look.district} · {look.faceShapeTag}
-                      </p>
-                      <h3 className="text-sm font-semibold text-[#09090B] leading-snug truncate">
-                        {look.styleName}
-                      </h3>
-                      <p className="text-xs text-[#52525B] truncate">{look.studioName}</p>
-                    </div>
-                  </div>
-                  <div className="px-3.5 pb-3.5 pt-2 border-t border-[#F4F4F5] flex items-center justify-between gap-2">
-                    <div className="tabular-nums">
-                      <span className="text-xs font-bold text-[#09090B]">
-                        {formatNaira(look.priceNgn)}
-                      </span>
-                      <span className="ml-1.5 text-[11px] text-[#71717A]">
-                        {look.durationLabel}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onBookStyleHere(look.shopId, look.serviceId, look.styleName)
-                      }
-                      className="inline-flex min-h-[36px] items-center rounded-lg bg-[#09090B] px-3 py-1.5 text-[11px] font-medium text-white hover:bg-[#27272A] transition-colors whitespace-nowrap"
-                    >
-                      Book Look
-                    </button>
-                  </div>
-                </article>
-              ))}
             </div>
           </div>
 

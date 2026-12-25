@@ -29,8 +29,11 @@ import {
   type ServerBookingState,
 } from './src/utils/serverGuards.ts';
 import {
+  CITY_HUBS,
   buildBonusFaceShapeStyles,
+  computeAllInEstimate,
   haversineDistanceKm,
+  rankSalonsForStyle,
 } from './src/utils/locationLogic.ts';
 import {
   bookingTransitionSchema,
@@ -64,6 +67,13 @@ import {
   finalizeImportedRows,
   isValidSalonIdParam,
 } from './src/utils/catalogImport.ts';
+import {
+  REVERSE_STYLE_JSON_SCHEMA,
+  REVERSE_STYLE_MODEL_OUTPUT_SCHEMA,
+  REVERSE_STYLE_REQUEST_SCHEMA,
+  REVERSE_STYLE_SYSTEM_PROMPT,
+  buildReverseStyleBreakdown,
+} from './src/utils/reverseStyleMatch.ts';
 import type {
   CatalogServiceItem,
   CustomerPreferencesRecord,
@@ -1557,6 +1567,231 @@ async function startServer() {
       catalogImportIdempotency.set(scopedIdemKey, responsePayload, Date.now(), payloadHash);
 
       res.status(200).json(responsePayload);
+    }
+  );
+
+  // Screenshot-to-Book ("Reverse Style Match") — strict same-city studio ranking, no SSRF URL fetch
+  app.post(
+    '/api/reverse-style-match',
+    requireSession,
+    async (req: AuthedRequest, res: Response) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const callerKey = getClientKey(req);
+      if (
+        !enforceRateLimit(
+          aiRateLimiter,
+          callerKey,
+          res,
+          'Too many style match requests right now. Please wait a minute and try again.'
+        ) ||
+        !enforceRateLimit(
+          aiDailyQuota,
+          callerKey,
+          res,
+          'Daily smart assistant limit reached. Browse Verified Looks or try again tomorrow.'
+        )
+      ) {
+        return;
+      }
+
+      const rawBody =
+        req.body && typeof req.body === 'object' ? (req.body as Record<string, unknown>) : {};
+      const cleanedImage =
+        typeof rawBody.imageBase64 === 'string' && rawBody.imageBase64.trim().length > 0
+          ? sanitizeBase64Image(rawBody.imageBase64)
+          : undefined;
+      if (
+        typeof rawBody.imageBase64 === 'string' &&
+        rawBody.imageBase64.trim().length > 0 &&
+        !cleanedImage
+      ) {
+        res.status(422).json({
+          error: 'INVALID_IMAGE',
+          message: 'Please upload a clear JPG, PNG, or WebP hairstyle screenshot.',
+        });
+        return;
+      }
+
+      const parsed = REVERSE_STYLE_REQUEST_SCHEMA.safeParse({
+        ...rawBody,
+        imageBase64: cleanedImage ?? undefined,
+      });
+      if (!parsed.success) {
+        res.status(422).json({
+          error: 'VALIDATION_FAILED',
+          message:
+            parsed.error.issues[0]?.message ||
+            'Upload a hairstyle screenshot or describe the look you want.',
+          issues: extractZodFieldErrors(parsed.error),
+        });
+        return;
+      }
+
+      const { imageBase64, mimeType, styleNotes, referenceUrl, gender, city } = parsed.data;
+      const apiKey = process.env.GEMINI_API_KEY;
+      if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+        res.status(503).json({
+          error: 'AI_UNAVAILABLE',
+          message: 'Screenshot matching is unavailable right now. Browse Verified Looks instead.',
+        });
+        return;
+      }
+
+      // Build text context without ever fetching referenceUrl server-side (SSRF-safe)
+      const promptLines = [
+        `Client track: ${gender === 'women' ? 'Women' : 'Men'}`,
+        `City for Naira pricing & studio matching: ${city}`,
+        styleNotes ? `Client description: ${styleNotes.replace(/[\r\n]+/g, ' ')}` : '',
+        referenceUrl ? `Client-provided link context (do not fetch): ${referenceUrl}` : '',
+        'Return strictly JSON matching the schema with honest Nigerian pricing and stylist prep guidance.',
+      ].filter(Boolean);
+
+      const inputParts: Array<
+        | { type: 'text'; text: string }
+        | { type: 'image'; mime_type: 'image/jpeg' | 'image/png' | 'image/webp'; data: string }
+      > = [{ type: 'text', text: promptLines.join('\n') }];
+
+      if (imageBase64) {
+        inputParts.push({
+          type: 'image',
+          mime_type: mimeType ?? 'image/jpeg',
+          data: imageBase64,
+        });
+      }
+
+      let rawText: string | undefined;
+      try {
+        const ai = new GoogleGenAI({
+          apiKey,
+          httpOptions: { timeout: 20_000, headers: { 'User-Agent': 'aistudio-build' } },
+        });
+        const interaction = await ai.interactions.create(
+          {
+            model: 'gemini-3.5-flash-lite',
+            system_instruction: REVERSE_STYLE_SYSTEM_PROMPT,
+            input: inputParts,
+            generation_config: { thinking_level: 'minimal' },
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: REVERSE_STYLE_JSON_SCHEMA as unknown as Record<string, unknown>,
+            },
+            store: false,
+          },
+          {
+            maxRetries: 0,
+            timeout: 20_000,
+          }
+        );
+        rawText = interaction.output_text?.trim();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
+          res.status(429).json({
+            error: 'AI_QUOTA_LIMITED',
+            message: 'Style matching is busy right now. Please retry shortly.',
+          });
+          return;
+        }
+        if (
+          msg.toLowerCase().includes('timeout') ||
+          msg.toLowerCase().includes('aborted') ||
+          (err instanceof Error && err.name === 'AbortError')
+        ) {
+          res.status(504).json({
+            error: 'AI_TIMEOUT',
+            message: 'Matching took too long. Try a clearer screenshot or shorter note.',
+          });
+          return;
+        }
+        console.error('reverse-style-match upstream error:', msg);
+        res.status(502).json({
+          error: 'AI_UPSTREAM_ERROR',
+          message: 'Could not read that style right now. Try another photo or browse Verified Looks.',
+        });
+        return;
+      }
+
+      if (!rawText) {
+        res.status(502).json({
+          error: 'EMPTY_AI_RESPONSE',
+          message: 'Could not identify a hairstyle clearly. Try a closer photo or brief description.',
+        });
+        return;
+      }
+
+      let decoded: unknown;
+      try {
+        decoded = JSON.parse(rawText);
+      } catch {
+        res.status(502).json({
+          error: 'MALFORMED_AI_JSON',
+          message: 'Could not organize the style details cleanly. Please retry.',
+        });
+        return;
+      }
+
+      const validated = REVERSE_STYLE_MODEL_OUTPUT_SCHEMA.safeParse(decoded);
+      if (!validated.success) {
+        res.status(422).json({
+          error: 'AI_SCHEMA_MISMATCH',
+          message: 'Style details were incomplete. Try adding a quick description.',
+        });
+        return;
+      }
+
+      const analysis = validated.data;
+      const estimatedBreakdown = buildReverseStyleBreakdown(analysis);
+
+      // Rank up to 3 verified same-city studios (pilot + verified active partners)
+      const verifiedPartnerLocations = [...salonPartners.values()]
+        .filter((p) => p.verificationStatus === 'verified' && p.isActive)
+        .map((p) => {
+          const { ownerSessionId: _omit, ...safePartner } = p;
+          return serializePartnerToShopLocation(safePartner);
+        })
+        .filter((loc): loc is NonNullable<typeof loc> => Boolean(loc));
+
+      const hub = CITY_HUBS.find((h) => h.city === city) ?? CITY_HUBS[0];
+      const cityContext = {
+        label: hub.label,
+        source: 'area' as const,
+        lat: hub.lat,
+        lng: hub.lng,
+        city: hub.city,
+      };
+      const allPool = [...ALL_PILOT_LOCATIONS, ...verifiedPartnerLocations];
+      const genderPool = allPool.filter((s) => s.category === gender);
+      const matchPool = genderPool.length > 0 ? genderPool : allPool;
+      const rankedMatches = rankSalonsForStyle(matchPool, analysis.styleTag, cityContext, 3).map(
+        (m) => {
+          const allIn = computeAllInEstimate(m.startingPriceNgn, m.matchedServiceName);
+          return {
+            shopId: m.shop.id,
+            shopName: m.shop.name,
+            city: m.shop.city ?? city,
+            district: m.shop.district,
+            rating: m.shop.rating,
+            waitLabel: m.shop.waitLabel,
+            distanceKm: m.distanceKm,
+            travelMin: m.travelMin,
+            isSpecialtyMatch: m.isSpecialtyMatch,
+            matchedServiceId: m.matchedServiceId,
+            matchedServiceName: m.matchedServiceName,
+            basePriceNgn: m.startingPriceNgn,
+            allInPriceNgn: allIn.totalAllInNgn,
+            depositNgn: allIn.deposit30PctNgn,
+            includesLabel: allIn.includesLabel,
+          };
+        }
+      );
+
+      res.status(200).json({
+        city,
+        analysis,
+        estimatedBreakdown,
+        matchedStudios: rankedMatches,
+      });
     }
   );
 

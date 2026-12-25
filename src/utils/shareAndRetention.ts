@@ -8,9 +8,17 @@ import type {
   RankedSalonMatch,
   ShopLocation,
   TouchUpReminder,
+  UserLocationContext,
   VerifiedLookExample,
 } from '../types/groomos.ts';
 import { formatDurationMinutes, formatNaira } from './formatters.ts';
+import {
+  computeAllInEstimate,
+  estimateTravelMinutes,
+  filterLocationsForUserCity,
+  haversineDistanceKm,
+  resolveActiveCityName,
+} from './locationLogic.ts';
 
 export function assignCommitmentTier(index: number, isTarget: boolean): CommitmentTier {
   if (isTarget || index === 0) return 'Safe Upgrade';
@@ -289,81 +297,132 @@ export function buildAskFriendWhatsAppUrl(
   )}`;
 }
 
+export interface LocalVerifiedLookCard extends VerifiedLookExample {
+  city: string;
+  distanceKm: number;
+  travelMin: number;
+  rating: number;
+  reviewCount: number;
+  waitLabel: string;
+  allInPriceNgn: number;
+  depositNgn: number;
+  extensionsNgn: number;
+  washPrepNgn: number;
+  packsRequired: number;
+  includesLabel: string;
+}
+
 export function buildVerifiedLookExamples(
   gender: Gender,
-  locations: ShopLocation[]
-): VerifiedLookExample[] {
-  const womenAssets = [
-    {
-      id: 'vl-w-1',
-      styleName: 'Waist-Length Boho Knotless',
-      image: '/src/assets/images/preset_waist_boho_knotless_1797479639945.jpg',
-      fallbackShopId: 'shop-zainab-braids',
-      faceShapeTag: 'Oval · Round',
-    },
-    {
-      id: 'vl-w-2',
-      styleName: '13x4 Bone Straight Bob Wig',
-      image: '/src/assets/images/preset_sleek_bob_wig_1797479640771.jpg',
-      fallbackShopId: 'shop-bella-natural',
-      faceShapeTag: 'Oval · Heart',
-    },
-    {
-      id: 'vl-w-3',
-      styleName: 'Sleek All-Back Cornrows',
-      image: '/src/assets/images/sample_woman_face_1797477511102.jpg',
-      fallbackShopId: 'shop-zainab-braids',
-      faceShapeTag: 'Square · Oval',
-    },
-  ];
+  locations: ShopLocation[],
+  userLocation?: UserLocationContext
+): LocalVerifiedLookCard[] {
+  const localPool = userLocation
+    ? filterLocationsForUserCity(locations, userLocation)
+    : locations;
+  const activeCity = userLocation ? resolveActiveCityName(userLocation) : 'Abuja';
 
-  const menAssets = [
-    {
-      id: 'vl-m-1',
-      styleName: 'Low Taper Fade + Sponge Curls',
-      image: '/src/assets/images/preset_low_taper_curls_1797479626440.jpg',
-      fallbackShopId: 'shop-crown-barbers',
-      faceShapeTag: 'Oval · Round',
-    },
-    {
-      id: 'vl-m-2',
-      styleName: 'High Skin Fade + Full Beard Sculpt',
-      image: '/src/assets/images/preset_high_skin_fade_1797479625339.jpg',
-      fallbackShopId: 'shop-garki-blades',
-      faceShapeTag: 'Square · Diamond',
-    },
-    {
-      id: 'vl-m-3',
-      styleName: 'Neat Dreadlock Retwist',
-      image: '/src/assets/images/sample_man_face_1797477510688.jpg',
-      fallbackShopId: 'shop-utako-locs',
-      faceShapeTag: 'Oblong · Square',
-    },
-  ];
+  const genderStudios = localPool.filter((s) => s.category === gender);
+  const effectiveStudios = genderStudios.length > 0 ? genderStudios : localPool;
+  if (effectiveStudios.length === 0) return [];
 
-  const sourceList = gender === 'women' ? womenAssets : menAssets;
+  const imageForService = (name: string, cat: Gender): string => {
+    const l = name.toLowerCase();
+    if (l.includes('knotless') || l.includes('boho') || l.includes('braid')) {
+      return '/src/assets/images/preset_waist_boho_knotless_1797479639945.jpg';
+    }
+    if (l.includes('bob') || l.includes('wig') || l.includes('lace') || l.includes('silk')) {
+      return '/src/assets/images/preset_sleek_bob_wig_1797479640771.jpg';
+    }
+    if (l.includes('cornrow') || l.includes('twist')) {
+      return '/src/assets/images/sample_woman_face_1797477511102.jpg';
+    }
+    if (l.includes('skin fade') || l.includes('beard')) {
+      return '/src/assets/images/preset_high_skin_fade_1797479625339.jpg';
+    }
+    if (l.includes('taper') || l.includes('sponge') || l.includes('fade')) {
+      return '/src/assets/images/preset_low_taper_curls_1797479626440.jpg';
+    }
+    if (l.includes('loc') || l.includes('retwist')) {
+      return '/src/assets/images/sample_man_face_1797477510688.jpg';
+    }
+    return cat === 'women'
+      ? '/src/assets/images/preset_waist_boho_knotless_1797479639945.jpg'
+      : '/src/assets/images/preset_low_taper_curls_1797479626440.jpg';
+  };
 
-  return sourceList.map((item) => {
-    const shop =
-      locations.find((s) => s.id === item.fallbackShopId) ??
-      locations.find((s) => s.category === gender) ??
-      locations[0];
-    const srv =
-      shop.services.find((sv) =>
-        sv.name.toLowerCase().includes(item.styleName.split(' ')[0].toLowerCase())
-      ) ?? shop.services[0];
+  // Build unique verified look cards directly from real city-filtered studio services (single source of truth)
+  const seenKeys = new Set<string>();
+  const cards: LocalVerifiedLookCard[] = [];
 
-    return {
-      id: item.id,
-      styleName: srv.name,
-      studioName: shop.name,
-      shopId: shop.id,
-      serviceId: srv.id,
-      district: shop.district,
-      priceNgn: srv.priceNgn,
-      durationLabel: formatDurationMinutes(srv.durationMin),
-      image: item.image,
-      faceShapeTag: item.faceShapeTag,
-    };
+  for (const shop of effectiveStudios) {
+    const dist = userLocation
+      ? haversineDistanceKm(userLocation.lat, userLocation.lng, shop.lat, shop.lng)
+      : shop.distanceKm;
+    const travelMin = estimateTravelMinutes(dist);
+
+    for (const srv of shop.services) {
+      const dedupeKey = `${shop.id}:${srv.id}`;
+      if (seenKeys.has(dedupeKey)) continue;
+      seenKeys.add(dedupeKey);
+
+      const allIn = computeAllInEstimate(srv.priceNgn, srv.name);
+      cards.push({
+        id: `vl-${shop.id}-${srv.id}`,
+        styleName: srv.name,
+        studioName: shop.name,
+        shopId: shop.id,
+        serviceId: srv.id,
+        city: shop.city ?? activeCity,
+        district: shop.district,
+        priceNgn: srv.priceNgn,
+        durationLabel: formatDurationMinutes(srv.durationMin),
+        image: imageForService(srv.name, shop.category),
+        faceShapeTag: shop.openNow ? shop.waitLabel : 'Book ahead',
+        distanceKm: dist,
+        travelMin,
+        rating: shop.rating,
+        reviewCount: shop.reviewCount,
+        waitLabel: shop.waitLabel,
+        allInPriceNgn: allIn.totalAllInNgn,
+        depositNgn: srv.depositNgn || allIn.deposit30PctNgn,
+        extensionsNgn: allIn.extensionsNgn,
+        washPrepNgn: allIn.washPrepNgn,
+        packsRequired: allIn.packsRequired,
+        includesLabel: allIn.includesLabel,
+      });
+    }
+  }
+
+  cards.sort((a, b) => {
+    if (a.distanceKm !== b.distanceKm) return a.distanceKm - b.distanceKm;
+    return b.rating - a.rating;
   });
+
+  return cards.slice(0, 6);
 }
+
+export function buildWhatsAppBookingQuoteUrl(params: {
+  studioName: string;
+  city: string;
+  district: string;
+  serviceName: string;
+  basePriceNgn: number;
+  allInPriceNgn: number;
+  depositNgn: number;
+  includesLabel: string;
+  waitLabel?: string;
+}): string {
+  const lines = [
+    `Hi ${params.studioName} (${params.district}, ${params.city}),`,
+    `I'd like to confirm a GroomOS slot for: ${params.serviceName}`,
+    `• Base install: ${formatNaira(params.basePriceNgn)}`,
+    `• Est. All-In (${params.includesLabel}): ${formatNaira(params.allInPriceNgn)}`,
+    `• Commitment deposit to lock chair: ${formatNaira(params.depositNgn)}`,
+    params.waitLabel ? `• Listed availability: ${params.waitLabel}` : '',
+    `Please confirm next open time so I can pay my deposit.`,
+  ].filter(Boolean);
+
+  return `https://wa.me/?text=${encodeURIComponent(lines.join('\n'))}`;
+}
+

@@ -78,7 +78,7 @@ export default function App() {
   >({});
 
   // Module 1 state
-  const [scanSubMode, setScanSubMode] = useState<ScanSubMode>('face-shape');
+  const [scanSubMode, setScanSubMode] = useState<ScanSubMode>('verified-looks');
   const [gender, setGender] = useState<Gender>('women');
   const [faceShape, setFaceShape] = useState<FaceShape>('Oval');
   const [hairGoal, setHairGoal] = useState<HairGoal>('Protective/Long');
