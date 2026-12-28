@@ -52,8 +52,8 @@ function ProductVisual({ product }: { product: ProductItem }) {
     <div
       className={`flex h-full w-full flex-col items-center justify-center p-6 text-center ${
         product.visualTone === 'obsidian'
-          ? 'bg-[#09090B] text-white'
-          : 'bg-[#F4F4F5] text-[#09090B]'
+          ? 'bg-[#181512] text-white'
+          : 'bg-[#EAE5DC] text-[#181512]'
       }`}
     >
       <Package className="h-8 w-8 opacity-75" aria-hidden="true" />
@@ -110,10 +110,10 @@ export const ShopView: React.FC<ShopViewProps> = ({
     <section aria-labelledby="shop-heading" className="space-y-5">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
-          <p className="text-xs font-medium text-[#71717A]">
+          <p className="text-xs font-medium text-[#5C554E]">
             GroomOS Marketplace · Same-Day Courier Dispatch
           </p>
-          <h1 id="shop-heading" className="mt-1 text-2xl sm:text-3xl font-bold text-[#09090B]">
+          <h1 id="shop-heading" className="mt-1 text-2xl sm:text-3xl font-bold text-[#181512]">
             Wigs, Attachments &amp; Grooming
           </h1>
         </div>
@@ -122,7 +122,7 @@ export const ShopView: React.FC<ShopViewProps> = ({
           <button
             type="button"
             onClick={onClearStyleTagHint}
-            className="w-fit min-h-[40px] rounded-xl border border-[#059669]/35 bg-[#059669]/5 px-3.5 py-2 text-xs font-medium text-[#059669] hover:bg-[#059669]/10"
+            className="w-fit min-h-[40px] rounded-xl border border-[#1F6F50]/35 bg-[#1F6F50]/5 px-3.5 py-2 text-xs font-medium text-[#1F6F50] hover:bg-[#1F6F50]/10"
           >
             Matched for {styleTagHint} · Clear
           </button>
@@ -145,8 +145,8 @@ export const ShopView: React.FC<ShopViewProps> = ({
               aria-pressed={active}
               className={`min-h-[42px] rounded-xl border px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                 active
-                  ? 'border-[#09090B] bg-[#09090B] text-white'
-                  : 'border-[#E4E4E7] bg-white text-[#71717A] hover:text-[#09090B]'
+                  ? 'border-[#181512] bg-[#181512] text-white'
+                  : 'border-[#DDD6CA] bg-white text-[#5C554E] hover:text-[#181512]'
               }`}
             >
               {category}
@@ -159,26 +159,26 @@ export const ShopView: React.FC<ShopViewProps> = ({
       {featuredAd && (
         <aside
           aria-label="Sponsored partner placement"
-          className="rounded-2xl border border-dashed border-[#D4D4D8] bg-[#F4F4F5]/65 p-4 sm:p-5"
+          className="rounded-2xl border border-dashed border-[#DDD6CA] bg-[#EAE5DC]/65 p-4 sm:p-5"
         >
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-2 text-[11px] uppercase tracking-wider text-[#71717A]">
-                <span className="font-semibold text-[#52525B]">Sponsored</span>
+              <div className="flex flex-wrap items-center gap-2 text-[11px] uppercase tracking-wider text-[#5C554E]">
+                <span className="font-semibold text-[#5C554E]">Sponsored</span>
                 <span aria-hidden="true">·</span>
                 <span>Partner offer</span>
                 <span aria-hidden="true">·</span>
                 <span className="normal-case tracking-normal">{featuredAd.brandName}</span>
               </div>
-              <h2 className="mt-1 text-base font-semibold text-[#09090B]">
+              <h2 className="mt-1 text-base font-semibold text-[#181512]">
                 {featuredAd.title}
               </h2>
-              <p className="mt-0.5 text-xs text-[#71717A]">{featuredAd.subtitle}</p>
+              <p className="mt-0.5 text-xs text-[#5C554E]">{featuredAd.subtitle}</p>
             </div>
             <button
               type="button"
               onClick={() => onSponsoredClick(featuredAd.id, featuredAd.linkedCategory)}
-              className="inline-flex min-h-[44px] w-full sm:w-auto items-center justify-center gap-1.5 rounded-xl border border-[#D4D4D8] bg-white px-4 py-2 text-xs font-medium text-[#09090B] hover:border-[#09090B] transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex min-h-[44px] w-full sm:w-auto items-center justify-center gap-1.5 rounded-xl border border-[#DDD6CA] bg-white px-4 py-2 text-xs font-medium text-[#181512] hover:border-[#181512] transition-colors whitespace-nowrap shrink-0"
             >
               <span>{featuredAd.ctaLabel}</span>
               <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
@@ -196,48 +196,48 @@ export const ShopView: React.FC<ShopViewProps> = ({
               key={product.id}
               className={`group flex flex-col justify-between overflow-hidden rounded-2xl border transition-colors ${
                 product.sponsored
-                  ? 'border-dashed border-[#D4D4D8] bg-[#FAFAFA]'
-                  : 'border-[#E4E4E7] bg-white'
+                  ? 'border-dashed border-[#DDD6CA] bg-[#F5F2EC]'
+                  : 'border-[#DDD6CA] bg-white'
               }`}
             >
               <div>
-                <div className="aspect-[4/3] w-full overflow-hidden border-b border-[#E4E4E7] bg-[#F4F4F5]">
+                <div className="aspect-[4/3] w-full overflow-hidden border-b border-[#DDD6CA] bg-[#EAE5DC]">
                   <ProductVisual product={product} />
                 </div>
 
                 <div className="p-4 sm:p-5">
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
                     {product.sponsored && (
-                      <span className="font-semibold uppercase tracking-wide text-[11px] text-[#52525B]">
+                      <span className="font-semibold uppercase tracking-wide text-[11px] text-[#5C554E]">
                         Sponsored
                       </span>
                     )}
                     {product.verifiedSeller && (
-                      <span className="inline-flex items-center gap-1 font-medium text-[#059669]">
+                      <span className="inline-flex items-center gap-1 font-medium text-[#1F6F50]">
                         <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
                         Verified
                       </span>
                     )}
                     {product.sameDayAbuja && (
-                      <span className="inline-flex items-center gap-1 text-[#71717A]">
+                      <span className="inline-flex items-center gap-1 text-[#5C554E]">
                         <Truck className="h-3 w-3" aria-hidden="true" />
                         Same-day Abuja
                       </span>
                     )}
                   </div>
 
-                  <p className="mt-2 text-xs text-[#71717A]">{product.brand}</p>
-                  <h2 className="mt-0.5 text-base font-semibold text-[#09090B] leading-snug">
+                  <p className="mt-2 text-xs text-[#5C554E]">{product.brand}</p>
+                  <h2 className="mt-0.5 text-base font-semibold text-[#181512] leading-snug">
                     {product.name}
                   </h2>
-                  <p className="mt-1.5 text-xs leading-relaxed text-[#71717A]">
+                  <p className="mt-1.5 text-xs leading-relaxed text-[#5C554E]">
                     {product.description}
                   </p>
                 </div>
               </div>
 
-              <div className="flex items-center justify-between gap-3 border-t border-[#E4E4E7] px-4 sm:px-5 py-3.5">
-                <span className="text-base font-bold text-[#09090B] tabular-nums">
+              <div className="flex items-center justify-between gap-3 border-t border-[#DDD6CA] px-4 sm:px-5 py-3.5">
+                <span className="text-base font-bold text-[#181512] tabular-nums">
                   {formatNaira(product.priceNgn)}
                 </span>
                 <button
@@ -246,8 +246,8 @@ export const ShopView: React.FC<ShopViewProps> = ({
                   aria-label={`Add ${product.name} to bag`}
                   className={`inline-flex min-h-[44px] items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
                     isJustAdded
-                      ? 'bg-[#059669] text-white'
-                      : 'bg-[#09090B] text-white hover:bg-[#27272A]'
+                      ? 'bg-[#1F6F50] text-white'
+                      : 'bg-[#181512] text-white hover:bg-[#27272A]'
                   }`}
                 >
                   {isJustAdded ? (

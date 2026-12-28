@@ -8,6 +8,7 @@ import {
   CustomerProfileRecord,
   FaceShape,
   Gender,
+  GroomingLane,
   HairGoal,
   MapFilter,
   NavTab,
@@ -35,15 +36,22 @@ import {
   INITIAL_STYLIST_SPLITS,
   SHOP_PRODUCTS,
 } from './data/seedData';
+import { sanitizeCreatorRef } from './utils/monetizationAndTiming';
 import { calculateCommissionSplit, formatNaira } from './utils/groomLogic';
 import { DEFAULT_USER_LOCATION } from './utils/locationLogic';
+import { AskFriendVoteOverlay } from './components/AskFriendVoteOverlay';
 import {
   DISTRICT_COORDS,
   serializePartnerToShopLocation,
 } from './utils/validationSchemas';
 import { useLocalStorageState } from './hooks/useLocalStorageState';
 import { useOnlineStatus } from './hooks/usePWAInstall';
-import { apiFetch, ensureSessionToken, resetSessionToken } from './utils/apiClient';
+import { apiFetch, ensureSessionToken, readJsonSafely, resetSessionToken } from './utils/apiClient';
+import {
+  clearGuestFaceShapeDraft,
+  loadGuestFaceShapeDraft,
+  mergeFaceShapeIntoPreferences,
+} from './utils/faceShapeStore';
 import {
   CUSTOMER_DRAFT_KEY,
   ONBOARDING_STATUS_KEY,
@@ -76,10 +84,27 @@ export default function App() {
   const [ratingOverrides, setRatingOverrides] = useState<
     Record<string, { rating: number; reviewCount: number }>
   >({});
+  const [gmpQuotaExceeded, setGmpQuotaExceeded] = useState(false);
+
+  useEffect(() => {
+    const onQuotaExceeded = () => setGmpQuotaExceeded(true);
+    window.addEventListener('gmp-quota-exceeded', onQuotaExceeded);
+    return () => window.removeEventListener('gmp-quota-exceeded', onQuotaExceeded);
+  }, []);
 
   // Module 1 state
   const [scanSubMode, setScanSubMode] = useState<ScanSubMode>('verified-looks');
-  const [gender, setGender] = useState<Gender>('women');
+  const [groomingLane, setGroomingLane] = useLocalStorageState<GroomingLane>(
+    'groomos_grooming_lane_v1',
+    'unisex'
+  );
+  const [groomingLaneExplicit, setGroomingLaneExplicit] = useLocalStorageState<boolean>(
+    'groomos_grooming_lane_explicit_v1',
+    false
+  );
+  const [gender, setGender] = useState<Gender>(() =>
+    groomingLane === 'feminine' ? 'women' : 'men'
+  );
   const [faceShape, setFaceShape] = useState<FaceShape>('Oval');
   const [hairGoal, setHairGoal] = useState<HairGoal>('Protective/Long');
 
@@ -97,6 +122,14 @@ export default function App() {
   const [shopCategory, setShopCategory] = useState<ShopCategory>('All');
   const [shopStyleHint, setShopStyleHint] = useState<string | null>(null);
   const [isCartOpen, setIsCartOpen] = useState(false);
+  const [creatorRef] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    try {
+      return sanitizeCreatorRef(new URLSearchParams(window.location.search).get('ref'));
+    } catch {
+      return null;
+    }
+  });
 
   // Persistent state in localStorage (session tokens are NEVER stored here)
   const [bookings, setBookings] = useLocalStorageState<BookingTicket[]>('groomos_bookings_v1', []);
@@ -167,17 +200,114 @@ export default function App() {
   const handleAccountLinked = useCallback(
     (profile: CustomerProfileRecord, preferences: CustomerPreferencesRecord) => {
       setCustomerRecord({ profile, preferences });
+      const linkedLane: GroomingLane =
+        preferences.groomingLane ??
+        (preferences.hairContext === 'men'
+          ? 'masculine'
+          : preferences.hairContext === 'women'
+          ? 'feminine'
+          : 'unisex');
+      setGroomingLane(linkedLane);
+      setGender(linkedLane === 'feminine' ? 'women' : 'men');
     },
-    [setCustomerRecord]
+    [setCustomerRecord, setGroomingLane]
   );
+
+  const handleRegisterFaceShape = useCallback(
+    (update: {
+      faceShape: FaceShape;
+      confidenceRatio: number;
+      source: 'gemini' | 'manual';
+      lastScannedAt: string;
+      gender: Gender;
+      groomingLane?: GroomingLane;
+    }) => {
+      setCustomerRecord((prev) => {
+        const mergedPrefs = mergeFaceShapeIntoPreferences(prev?.preferences, {
+          faceShape: update.faceShape,
+          confidenceRatio: update.confidenceRatio,
+          source: update.source,
+          lastScannedAt: update.lastScannedAt,
+          hairContext: update.gender,
+          groomingLane: update.groomingLane,
+          defaultCity: userLocation.city ?? 'Abuja',
+          defaultDistrict: userLocation.district ?? 'Wuse II',
+        });
+        const profile: CustomerProfileRecord = prev?.profile ?? {
+          id: `guest-${guestId}`,
+          role: 'customer',
+          fullName: 'Guest User',
+          displayHandle: 'guest',
+        };
+        return { profile, preferences: mergedPrefs };
+      });
+      void apiFetch('/api/customer/face-shape', {
+        method: 'POST',
+        body: JSON.stringify({
+          faceShape: update.faceShape,
+          confidenceRatio: update.confidenceRatio,
+          source: update.source,
+          lastScannedAt: update.lastScannedAt,
+          groomingLane: update.groomingLane,
+          gender: update.gender,
+        }),
+      })
+        .then((res) => readJsonSafely(res))
+        .catch(() => null);
+    },
+    [guestId, setCustomerRecord, userLocation.city, userLocation.district]
+  );
+
+  // Restore saved guest face-shape draft from IndexedDB when no scan is currently loaded
+  useEffect(() => {
+    let active = true;
+    void loadGuestFaceShapeDraft().then((draft) => {
+      if (!active || !draft) return;
+      setFaceShape((curr) => (customerRecord?.preferences?.faceShape ? curr : draft.faceShape));
+      setCustomerRecord((prev) => {
+        if (prev?.preferences?.faceShape) return prev;
+        const mergedPrefs = mergeFaceShapeIntoPreferences(prev?.preferences, {
+          faceShape: draft.faceShape,
+          confidenceRatio: draft.confidenceRatio,
+          source: draft.source,
+          lastScannedAt: draft.lastScannedAt,
+          hairContext: draft.gender,
+        });
+        const profile: CustomerProfileRecord = prev?.profile ?? {
+          id: `guest-${guestId}`,
+          role: 'customer',
+          fullName: 'Guest User',
+          displayHandle: 'guest',
+        };
+        return { profile, preferences: mergedPrefs };
+      });
+    });
+    return () => {
+      active = false;
+    };
+  }, [guestId, setCustomerRecord]);
 
   const handleCustomerCompleted = useCallback(
     (profile: CustomerProfileRecord, preferences: CustomerPreferencesRecord) => {
       setCustomerRecord({ profile, preferences });
       setOnboardingStatus('completed');
-      if (preferences.hairContext === 'men' || preferences.hairContext === 'women') {
-        setGender(preferences.hairContext);
-      }
+      const completedLane: GroomingLane =
+        preferences.groomingLane ??
+        (preferences.hairContext === 'men'
+          ? 'masculine'
+          : preferences.hairContext === 'women'
+          ? 'feminine'
+          : 'unisex');
+      setGroomingLane(completedLane);
+      setGroomingLaneExplicit(true);
+      setGender(completedLane === 'feminine' ? 'women' : 'men');
+      setMapFilter(
+        completedLane === 'masculine'
+          ? "Men's Barber"
+          : completedLane === 'feminine'
+          ? "Women's Hair"
+          : 'All'
+      );
       const cityName = preferences.city || 'Abuja';
       const coords =
         preferences.locationConsent &&
@@ -302,6 +432,65 @@ export default function App() {
     []
   );
 
+  const handleChangeGroomingLane = useCallback(
+    (nextLane: GroomingLane) => {
+      const nextGender: Gender = nextLane === 'feminine' ? 'women' : 'men';
+      const nextHairContext =
+        nextLane === 'masculine' ? 'men' : nextLane === 'feminine' ? 'women' : 'unisex';
+      setGroomingLane(nextLane);
+      setGroomingLaneExplicit(true);
+      setGender(nextGender);
+      setMapFilter(
+        nextLane === 'masculine'
+          ? "Men's Barber"
+          : nextLane === 'feminine'
+          ? "Women's Hair"
+          : 'All'
+      );
+      const updatedIso = new Date().toISOString();
+      // Only mutate customerRecord if a real/onboarding profile already exists (never fabricate Guest User @guest)
+      setCustomerRecord((prev) => {
+        if (!prev) return prev;
+        return {
+          profile: prev.profile,
+          preferences: {
+            ...prev.preferences,
+            groomingLane: nextLane,
+            hairContext: nextHairContext,
+          },
+        };
+      });
+      if (faceShape) {
+        void apiFetch('/api/customer/face-shape', {
+          method: 'POST',
+          body: JSON.stringify({
+            faceShape,
+            confidenceRatio: customerRecord?.preferences?.faceConfidence ?? 0.8,
+            source: customerRecord?.preferences?.faceShapeSource ?? 'manual',
+            lastScannedAt: updatedIso,
+            groomingLane: nextLane,
+            gender: nextGender,
+          }),
+        })
+          .then((res) => readJsonSafely(res))
+          .catch(() => null);
+      }
+      notify(
+        `Grooming lane set to ${nextLane === 'masculine' ? 'Masculine' : nextLane === 'feminine' ? 'Feminine' : 'Unisex'}.`,
+        'emerald'
+      );
+    },
+    [
+      customerRecord?.preferences?.faceConfidence,
+      customerRecord?.preferences?.faceShapeSource,
+      faceShape,
+      notify,
+      setCustomerRecord,
+      setGroomingLane,
+      setGroomingLaneExplicit,
+    ]
+  );
+
   const handleSignOut = useCallback(async () => {
     try {
       await apiFetch('/api/auth/sign-out', { method: 'POST' });
@@ -310,14 +499,25 @@ export default function App() {
     }
     resetSessionToken();
     clearGuestLocalState();
+    void clearGuestFaceShapeDraft();
     setGuestId(getOrCreateGuestId());
     setCustomerRecord(null);
     setPartnerDraft(null);
+    setGroomingLane('unisex');
+    setGroomingLaneExplicit(false);
+    setMapFilter('All');
     setOnboardingOpen(false);
     setOnboardingStatus('unset');
     setActiveTab('scan');
     notify('Signed out · device draft cleared', 'obsidian');
-  }, [notify, setCustomerRecord, setOnboardingStatus, setPartnerDraft]);
+  }, [
+    notify,
+    setCustomerRecord,
+    setGroomingLane,
+    setGroomingLaneExplicit,
+    setOnboardingStatus,
+    setPartnerDraft,
+  ]);
 
   // Cross-module handlers from AI Style Scan
   const handleFindStylistsFromScan = (styleTag: string) => {
@@ -610,13 +810,39 @@ export default function App() {
           onCustomerCompleted={handleCustomerCompleted}
           onPartnerSaved={handlePartnerSaved}
           onNotify={notify}
+          googleMapsQuotaExceeded={gmpQuotaExceeded}
+        />
+        <AskFriendVoteOverlay
+          onNotify={notify}
+          onBookStyle={(styleTag, styleName) => {
+            setOnboardingStatus('browsing');
+            handleFindStylistsFromScan(styleTag);
+            notify(`Ready to book ${styleName}`, 'emerald');
+          }}
         />
       </>
     );
   }
 
   return (
-    <div className="min-h-screen bg-[#FAFAFA] text-[#09090B] pb-[calc(5.5rem+env(safe-area-inset-bottom))] md:pb-12">
+    <div className="min-h-screen bg-[#F5F2EC] text-[#181512] pb-[calc(5.5rem+env(safe-area-inset-bottom))] md:pb-12">
+      {gmpQuotaExceeded && (
+        <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
+          <span>
+            Google Maps Platform quota reached. If you are the app owner, visit{' '}
+            <a
+              href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline font-semibold text-amber-950 hover:text-amber-800"
+            >
+              maps developer site
+            </a>{' '}
+            for instructions to update your account.
+          </span>
+        </div>
+      )}
+
       <NavigationShell
         activeTab={activeTab}
         onSelectTab={handleSelectTab}
@@ -645,6 +871,9 @@ export default function App() {
               onChangeSubMode={setScanSubMode}
               gender={gender}
               onChangeGender={setGender}
+              groomingLane={groomingLane}
+              groomingLaneExplicit={groomingLaneExplicit}
+              onChangeGroomingLane={handleChangeGroomingLane}
               faceShape={faceShape}
               onChangeFaceShape={setFaceShape}
               hairGoal={hairGoal}
@@ -661,11 +890,16 @@ export default function App() {
               reminders={reminders}
               onAddReminder={handleAddReminder}
               campaigns={campaigns}
+              registeredPreferences={customerRecord?.preferences ?? null}
+              onRegisterFaceShape={handleRegisterFaceShape}
               onFindStylists={handleFindStylistsFromScan}
               onBookStyleHere={handleBookStyleHere}
               onShopStyleNeeds={handleShopNeedsFromScan}
               onSponsoredClick={handleSponsoredClick}
               onNotify={notify}
+              products={SHOP_PRODUCTS}
+              creatorRef={creatorRef}
+              onAddToCart={handleAddToCart}
             />
           </RouteErrorBoundary>
         )}
@@ -684,6 +918,9 @@ export default function App() {
               onChangeLocation={setUserLocation}
               onBookSlot={handleBookSlotFromMap}
               onOpenReviews={(shop) => setReviewModalShop(shop)}
+              groomingLane={groomingLane}
+              onChangeGroomingLane={handleChangeGroomingLane}
+              googleMapsQuotaExceeded={gmpQuotaExceeded}
             />
           </RouteErrorBoundary>
         )}
@@ -715,6 +952,7 @@ export default function App() {
               onNotify={notify}
               paymentMode={paymentMode}
               onOpenReviews={(shop) => setReviewModalShop(shop)}
+              creatorRef={creatorRef}
             />
           </RouteErrorBoundary>
         )}
@@ -762,6 +1000,8 @@ export default function App() {
               customerPreferences={customerRecord?.preferences ?? null}
               partnerDraft={partnerDraft}
               onboardingStatus={onboardingStatus}
+              groomingLane={groomingLane}
+              onChangeGroomingLane={handleChangeGroomingLane}
               onOpenOnboarding={handleOpenOnboarding}
               onSignOut={() => void handleSignOut()}
               onPartnerStatusChanged={handlePartnerStatusChanged}
@@ -794,15 +1034,19 @@ export default function App() {
         onCustomerCompleted={handleCustomerCompleted}
         onPartnerSaved={handlePartnerSaved}
         onNotify={notify}
+        googleMapsQuotaExceeded={gmpQuotaExceeded}
       />
 
-      <StudioReviewsModal
-        shop={reviewModalShop}
-        defaultAuthorName={customerRecord?.profile.fullName || ''}
-        onClose={() => setReviewModalShop(null)}
-        onSummaryUpdated={handleReviewSummaryUpdated}
-        onNotify={notify}
-      />
+      <RouteErrorBoundary routeName="Studio Reviews">
+        <StudioReviewsModal
+          shop={reviewModalShop}
+          defaultAuthorName={customerRecord?.profile.fullName || ''}
+          onClose={() => setReviewModalShop(null)}
+          onBookStudio={handleBookSlotFromMap}
+          onSummaryUpdated={handleReviewSummaryUpdated}
+          onNotify={notify}
+        />
+      </RouteErrorBoundary>
 
       {/* Minimalist Toast Notification */}
       <div
@@ -812,13 +1056,13 @@ export default function App() {
         {toasts.map((t) => (
           <div
             key={t.id}
-            className="pointer-events-auto flex w-full md:w-auto items-center justify-between gap-2.5 rounded-xl border border-[#27272A] bg-[#09090B] px-3.5 py-2.5 text-xs font-medium text-white shadow-lg"
+            className="pointer-events-auto flex w-full md:w-auto items-center justify-between gap-2.5 rounded-xl border border-[#2A303C] bg-[#181512] px-3.5 py-2.5 text-xs font-medium text-[#F5F2EC] shadow-lg"
           >
             <div className="flex items-center gap-2 min-w-0">
               {t.tone === 'emerald' ? (
-                <Check className="h-3.5 w-3.5 shrink-0 text-[#059669]" aria-hidden="true" />
+                <Check className="h-3.5 w-3.5 shrink-0 text-[#3FA37A]" aria-hidden="true" />
               ) : (
-                <Info className="h-3.5 w-3.5 shrink-0 text-[#2563EB]" aria-hidden="true" />
+                <Info className="h-3.5 w-3.5 shrink-0 text-[#D4A359]" aria-hidden="true" />
               )}
               <span className="leading-snug">{t.message}</span>
             </div>
@@ -826,13 +1070,22 @@ export default function App() {
               type="button"
               onClick={() => setToasts((prev) => prev.filter((item) => item.id !== t.id))}
               aria-label="Dismiss notification"
-              className="shrink-0 text-white/60 hover:text-white min-w-[28px] min-h-[28px] flex items-center justify-center"
+              className="shrink-0 text-[#F5F2EC]/65 hover:text-[#F5F2EC] min-w-[28px] min-h-[28px] flex items-center justify-center"
             >
               ×
             </button>
           </div>
         ))}
       </div>
+
+      {/* Shared 24-hour Ask Friends Vote Sheet (opens when URL has ?poll=<token> or ?vote=<token>) */}
+      <AskFriendVoteOverlay
+        onNotify={notify}
+        onBookStyle={(styleTag, styleName) => {
+          handleFindStylistsFromScan(styleTag);
+          notify(`Ready to book ${styleName}`, 'emerald');
+        }}
+      />
     </div>
   );
 }

@@ -143,6 +143,7 @@ export const customerOnboardingSchema = z
       .refine((v) => !v || z.string().email().safeParse(v).success, 'Enter a valid email address'),
     avatarUrl: z.string().trim().max(300).optional(),
     hairContext: z.enum(['men', 'women', 'unisex']),
+    groomingLane: z.enum(['masculine', 'feminine', 'unisex']).optional(),
     hairTexture: z.string().trim().max(40).optional(),
     budgetTier: z.enum(['value', 'mid', 'premium']),
     touchupIntervalDays: z
@@ -245,7 +246,7 @@ export const salonPartnerOnboardingSchema = z
     if (val.lat === 0 && val.lng === 0) {
       ctx.addIssue({
         code: 'custom',
-        message: 'Set a valid Abuja map pin (0, 0 is not allowed)',
+        message: 'Set a valid studio map pin (0, 0 is not allowed)',
         path: ['lat'],
       });
     }
@@ -448,10 +449,13 @@ export function serializePartnerToShopLocation(partner: SalonPartnerDraft): Shop
     verifiedStyles,
     lat: partner.lat,
     lng: partner.lng,
+    geoPointWkt: partner.geoPointWkt || `POINT(${partner.lng.toFixed(6)} ${partner.lat.toFixed(6)})`,
     mapX: Math.min(88, Math.max(12, districtMeta.mapX + 4)),
     mapY: Math.min(86, Math.max(14, districtMeta.mapY + 4)),
     address: partner.addressLandmark,
     leadStylist: leadChair?.stylistName || 'Lead Stylist',
+    phoneE164: partner.contactPhoneE164,
+    whatsappE164: partner.whatsappPhoneE164,
     services: activeServices.map((s) => {
       const priceNgn = koboToNaira(s.priceKobo);
       const depositKobo =

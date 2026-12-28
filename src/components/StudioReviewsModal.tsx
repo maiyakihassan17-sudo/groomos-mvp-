@@ -1,12 +1,14 @@
 import React, { useEffect, useState } from 'react';
-import { Check, Loader2, Star, X } from 'lucide-react';
+import { Check, Lock, Loader2, ShieldCheck, Star, X } from 'lucide-react';
 import { ShopLocation, StudioReview } from '../types/groomos';
-import { apiFetch } from '../utils/apiClient';
+import { apiFetch, createIdempotencyKey } from '../utils/apiClient';
+import type { ReviewEligibilityResult } from '../utils/mapDiscovery';
 
 interface StudioReviewsModalProps {
   shop: ShopLocation | null;
   defaultAuthorName?: string;
   onClose: () => void;
+  onBookStudio?: (shop: ShopLocation) => void;
   onSummaryUpdated?: (shopId: string, rating: number, reviewCount: number) => void;
   onNotify?: (message: string, tone?: 'emerald' | 'amber' | 'cobalt' | 'obsidian') => void;
 }
@@ -21,11 +23,13 @@ export const StudioReviewsModal: React.FC<StudioReviewsModalProps> = ({
   shop,
   defaultAuthorName = '',
   onClose,
+  onBookStudio,
   onSummaryUpdated,
   onNotify,
 }) => {
   const [reviews, setReviews] = useState<StudioReview[]>([]);
   const [summary, setSummary] = useState<ReviewSummary | null>(null);
+  const [eligibility, setEligibility] = useState<ReviewEligibilityResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [showForm, setShowForm] = useState(false);
   const [authorName, setAuthorName] = useState(defaultAuthorName);
@@ -43,16 +47,24 @@ export const StudioReviewsModal: React.FC<StudioReviewsModalProps> = ({
     setAuthorName(defaultAuthorName);
     setShowForm(false);
     setError('');
+    setEligibility(null);
     setLoading(true);
     let cancelled = false;
 
-    fetch(`/api/studios/${encodeURIComponent(shop.id)}/reviews`)
+    apiFetch(`/api/studios/${encodeURIComponent(shop.id)}/reviews`)
       .then((res) => res.json())
-      .then((data: { reviews?: StudioReview[]; summary?: ReviewSummary }) => {
-        if (cancelled) return;
-        setReviews(Array.isArray(data.reviews) ? data.reviews : []);
-        if (data.summary) setSummary(data.summary);
-      })
+      .then(
+        (data: {
+          reviews?: StudioReview[];
+          summary?: ReviewSummary;
+          eligibility?: ReviewEligibilityResult;
+        }) => {
+          if (cancelled) return;
+          setReviews(Array.isArray(data.reviews) ? data.reviews : []);
+          if (data.summary) setSummary(data.summary);
+          if (data.eligibility) setEligibility(data.eligibility);
+        }
+      )
       .catch(() => {
         if (!cancelled) setError('Could not load studio reviews right now.');
       })
@@ -69,32 +81,43 @@ export const StudioReviewsModal: React.FC<StudioReviewsModalProps> = ({
 
   const displayRating = summary?.averageRating ?? shop.rating;
   const displayCount = summary?.reviewCount ?? shop.reviewCount;
+  const canReview = Boolean(eligibility?.canReview);
+  const alreadyReviewed = Boolean(eligibility?.alreadyReviewed);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!authorName.trim() || !comment.trim()) {
-      setError('Enter your name and a short review comment.');
+    if (!authorName.trim() || comment.trim().length < 4) {
+      setError('Enter your name and a short review (at least 4 characters).');
       return;
     }
     setError('');
     setSubmitting(true);
     try {
-      const res = await apiFetch(`/api/studios/${encodeURIComponent(shop.id)}/reviews`, {
-        method: 'POST',
-        body: JSON.stringify({
-          authorName: authorName.trim(),
-          rating,
-          styleTag: styleTag.trim() || shop.featuredService,
-          comment: comment.trim(),
-          beforeNote: beforeNote.trim() || undefined,
-          afterNote: afterNote.trim() || undefined,
-        }),
-      });
+      const idemKey = createIdempotencyKey('rev');
+      const res = await apiFetch(
+        `/api/studios/${encodeURIComponent(shop.id)}/reviews`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            authorName: authorName.trim(),
+            rating,
+            styleTag: styleTag.trim() || shop.featuredService,
+            comment: comment.trim(),
+            beforeNote: beforeNote.trim() || undefined,
+            afterNote: afterNote.trim() || undefined,
+          }),
+        },
+        idemKey
+      );
       const data = (await res.json().catch(() => ({}))) as {
         review?: StudioReview;
         summary?: ReviewSummary;
+        eligibility?: ReviewEligibilityResult;
         error?: string;
       };
+      if (data.eligibility) {
+        setEligibility(data.eligibility);
+      }
       if (!res.ok || !data.review) {
         setError(data.error || 'Could not post review. Please try again.');
         return;
@@ -108,7 +131,7 @@ export const StudioReviewsModal: React.FC<StudioReviewsModalProps> = ({
       setBeforeNote('');
       setAfterNote('');
       setShowForm(false);
-      onNotify?.(`Review added for ${shop.name}`, 'emerald');
+      onNotify?.(`Verified review added for ${shop.name}`, 'emerald');
     } catch {
       setError('Network error while posting review. Please retry.');
     } finally {
@@ -126,18 +149,21 @@ export const StudioReviewsModal: React.FC<StudioReviewsModalProps> = ({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-t-2xl sm:rounded-2xl border border-[#E4E4E7] bg-white p-5 sm:p-6 shadow-xl">
-        <div className="flex items-start justify-between gap-3 border-b border-[#E4E4E7] pb-4">
+      <div className="max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-t-2xl sm:rounded-2xl border border-[#DDD6CA] bg-white p-5 sm:p-6 shadow-xl">
+        <div className="flex items-start justify-between gap-3 border-b border-[#DDD6CA] pb-4">
           <div className="min-w-0">
-            <p className="text-xs font-medium text-[#71717A]">
+            <p className="text-xs font-medium text-[#5C554E]">
               {shop.district}, {shop.city ?? 'Abuja'}
             </p>
-            <h2 id="studio-reviews-title" className="mt-0.5 text-lg font-bold text-[#09090B] truncate">
+            <h2
+              id="studio-reviews-title"
+              className="mt-0.5 text-lg font-bold text-[#181512] truncate"
+            >
               {shop.name}
             </h2>
-            <div className="mt-1 flex items-center gap-2 text-xs text-[#52525B] tabular-nums">
-              <span className="inline-flex items-center gap-1 font-semibold text-[#09090B]">
-                <Star className="h-3.5 w-3.5 fill-[#09090B] text-[#09090B]" aria-hidden="true" />
+            <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-[#5C554E] tabular-nums">
+              <span className="inline-flex items-center gap-1 font-semibold text-[#181512]">
+                <Star className="h-3.5 w-3.5 fill-[#181512] text-[#181512]" aria-hidden="true" />
                 {displayRating.toFixed(1)}
               </span>
               <span aria-hidden="true">·</span>
@@ -145,7 +171,7 @@ export const StudioReviewsModal: React.FC<StudioReviewsModalProps> = ({
               {summary && summary.verifiedCount > 0 && (
                 <>
                   <span aria-hidden="true">·</span>
-                  <span className="text-[#059669] font-medium">
+                  <span className="text-[#1F6F50] font-medium">
                     {summary.verifiedCount} verified visits
                   </span>
                 </>
@@ -157,31 +183,80 @@ export const StudioReviewsModal: React.FC<StudioReviewsModalProps> = ({
             type="button"
             onClick={onClose}
             aria-label="Close studio reviews"
-            className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[#E4E4E7] text-[#52525B] hover:bg-[#F4F4F5]"
+            className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[#DDD6CA] text-[#5C554E] hover:bg-[#EAE5DC]"
           >
             <X className="h-4 w-4" aria-hidden="true" />
           </button>
         </div>
 
-        <div className="mt-4 flex items-center justify-between gap-2">
-          <h3 className="text-sm font-semibold text-[#09090B]">Before &amp; After Guest Notes</h3>
-          <button
-            type="button"
-            onClick={() => setShowForm((v) => !v)}
-            className="min-h-[38px] rounded-xl bg-[#09090B] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#27272A] whitespace-nowrap"
-          >
-            {showForm ? 'Cancel' : 'Write Review'}
-          </button>
+        {/* Verified Review Eligibility Banner */}
+        <div className="mt-4 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex items-center gap-1.5">
+            <ShieldCheck className="h-4 w-4 text-[#1F6F50] shrink-0" aria-hidden="true" />
+            <h3 className="text-sm font-semibold text-[#181512]">Verified Guest Reviews</h3>
+          </div>
+          {canReview && (
+            <button
+              type="button"
+              onClick={() => setShowForm((v) => !v)}
+              className="min-h-[38px] rounded-xl bg-[#181512] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#27272A] whitespace-nowrap"
+            >
+              {showForm ? 'Cancel' : 'Write Verified Review'}
+            </button>
+          )}
         </div>
 
-        {showForm && (
+        {!loading && !canReview && (
+          <div
+            data-testid="review-gate-notice"
+            className="mt-3 flex flex-col gap-2.5 rounded-xl border border-[#DDD6CA] bg-[#F5F2EC] p-3.5 sm:flex-row sm:items-center sm:justify-between"
+          >
+            <div className="flex items-start gap-2 min-w-0">
+              <Lock className="h-4 w-4 shrink-0 text-[#5C554E] mt-0.5" aria-hidden="true" />
+              <div className="text-xs leading-relaxed text-[#5C554E]">
+                {alreadyReviewed ? (
+                  <span>
+                    <strong className="font-semibold text-[#181512]">Visit already reviewed.</strong>{' '}
+                    One verified review is allowed per completed booking or claimed gift slot.
+                  </span>
+                ) : (
+                  <span>
+                    Reviews are restricted to guests with a{' '}
+                    <strong className="font-semibold text-[#181512]">completed booking</strong> or{' '}
+                    <strong className="font-semibold text-[#181512]">claimed gift slot</strong> at{' '}
+                    {shop.name}.
+                  </span>
+                )}
+              </div>
+            </div>
+            {!alreadyReviewed && onBookStudio && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onBookStudio(shop);
+                }}
+                className="min-h-[36px] shrink-0 rounded-xl bg-[#181512] px-3 text-xs font-semibold text-white hover:bg-[#27272A] whitespace-nowrap"
+              >
+                Book Studio
+              </button>
+            )}
+          </div>
+        )}
+
+        {showForm && canReview && (
           <form
             onSubmit={handleSubmit}
-            className="mt-3 rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] p-4 space-y-3"
+            className="mt-3 rounded-xl border border-[#DDD6CA] bg-[#F5F2EC] p-4 space-y-3"
           >
+            <p className="text-[11px] font-medium text-[#047857]">
+              {eligibility?.verifiedVia === 'gift'
+                ? 'Verified via your claimed gift slot at this studio.'
+                : 'Verified via your completed booking at this studio.'}
+            </p>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label htmlFor="rev-author" className="block text-xs font-medium text-[#09090B]">
+                <label htmlFor="rev-author" className="block text-xs font-medium text-[#181512]">
                   Your Name
                 </label>
                 <input
@@ -190,11 +265,11 @@ export const StudioReviewsModal: React.FC<StudioReviewsModalProps> = ({
                   value={authorName}
                   onChange={(e) => setAuthorName(e.target.value)}
                   placeholder="e.g. Amina Y."
-                  className="mt-1 w-full min-h-[40px] rounded-lg border border-[#E4E4E7] bg-white px-3 text-xs text-[#09090B]"
+                  className="mt-1 w-full min-h-[40px] rounded-lg border border-[#DDD6CA] bg-white px-3 text-xs text-[#181512]"
                 />
               </div>
               <div>
-                <span className="block text-xs font-medium text-[#09090B]">Rating</span>
+                <span className="block text-xs font-medium text-[#181512]">Rating</span>
                 <div className="mt-1 flex items-center gap-1">
                   {[1, 2, 3, 4, 5].map((n) => (
                     <button
@@ -202,11 +277,11 @@ export const StudioReviewsModal: React.FC<StudioReviewsModalProps> = ({
                       type="button"
                       onClick={() => setRating(n)}
                       aria-label={`Rate ${n} stars`}
-                      className="inline-flex h-10 w-10 items-center justify-center rounded-lg border border-[#E4E4E7] bg-white"
+                      className="inline-flex h-10 w-10 items-center justify-center rounded-lg border border-[#DDD6CA] bg-white"
                     >
                       <Star
                         className={`h-4 w-4 ${
-                          n <= rating ? 'fill-[#09090B] text-[#09090B]' : 'text-[#D4D4D8]'
+                          n <= rating ? 'fill-[#181512] text-[#181512]' : 'text-[#DDD6CA]'
                         }`}
                         aria-hidden="true"
                       />
@@ -217,7 +292,7 @@ export const StudioReviewsModal: React.FC<StudioReviewsModalProps> = ({
             </div>
 
             <div>
-              <label htmlFor="rev-style" className="block text-xs font-medium text-[#09090B]">
+              <label htmlFor="rev-style" className="block text-xs font-medium text-[#181512]">
                 Style / Service
               </label>
               <input
@@ -225,13 +300,13 @@ export const StudioReviewsModal: React.FC<StudioReviewsModalProps> = ({
                 type="text"
                 value={styleTag}
                 onChange={(e) => setStyleTag(e.target.value)}
-                className="mt-1 w-full min-h-[40px] rounded-lg border border-[#E4E4E7] bg-white px-3 text-xs text-[#09090B]"
+                className="mt-1 w-full min-h-[40px] rounded-lg border border-[#DDD6CA] bg-white px-3 text-xs text-[#181512]"
               />
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label htmlFor="rev-before" className="block text-xs font-medium text-[#09090B]">
+                <label htmlFor="rev-before" className="block text-xs font-medium text-[#181512]">
                   Before Note (optional)
                 </label>
                 <input
@@ -240,11 +315,11 @@ export const StudioReviewsModal: React.FC<StudioReviewsModalProps> = ({
                   value={beforeNote}
                   onChange={(e) => setBeforeNote(e.target.value)}
                   placeholder="e.g. Overgrown taper"
-                  className="mt-1 w-full min-h-[40px] rounded-lg border border-[#E4E4E7] bg-white px-3 text-xs text-[#09090B]"
+                  className="mt-1 w-full min-h-[40px] rounded-lg border border-[#DDD6CA] bg-white px-3 text-xs text-[#181512]"
                 />
               </div>
               <div>
-                <label htmlFor="rev-after" className="block text-xs font-medium text-[#09090B]">
+                <label htmlFor="rev-after" className="block text-xs font-medium text-[#181512]">
                   After Note (optional)
                 </label>
                 <input
@@ -253,13 +328,13 @@ export const StudioReviewsModal: React.FC<StudioReviewsModalProps> = ({
                   value={afterNote}
                   onChange={(e) => setAfterNote(e.target.value)}
                   placeholder="e.g. Crisp lineup, clean blend"
-                  className="mt-1 w-full min-h-[40px] rounded-lg border border-[#E4E4E7] bg-white px-3 text-xs text-[#09090B]"
+                  className="mt-1 w-full min-h-[40px] rounded-lg border border-[#DDD6CA] bg-white px-3 text-xs text-[#181512]"
                 />
               </div>
             </div>
 
             <div>
-              <label htmlFor="rev-comment" className="block text-xs font-medium text-[#09090B]">
+              <label htmlFor="rev-comment" className="block text-xs font-medium text-[#181512]">
                 Review
               </label>
               <textarea
@@ -268,12 +343,12 @@ export const StudioReviewsModal: React.FC<StudioReviewsModalProps> = ({
                 value={comment}
                 onChange={(e) => setComment(e.target.value)}
                 placeholder="How was the chair wait, finish, and longevity?"
-                className="mt-1 w-full rounded-lg border border-[#E4E4E7] bg-white px-3 py-2 text-xs text-[#09090B]"
+                className="mt-1 w-full rounded-lg border border-[#DDD6CA] bg-white px-3 py-2 text-xs text-[#181512]"
               />
             </div>
 
             {error && (
-              <p role="alert" className="text-xs font-medium text-[#DC2626]">
+              <p role="alert" className="text-xs font-medium text-[#A63A2B]">
                 {error}
               </p>
             )}
@@ -281,7 +356,7 @@ export const StudioReviewsModal: React.FC<StudioReviewsModalProps> = ({
             <button
               type="submit"
               disabled={submitting}
-              className="inline-flex min-h-[42px] w-full items-center justify-center gap-2 rounded-xl bg-[#09090B] px-4 text-xs font-semibold text-white hover:bg-[#27272A] disabled:opacity-60"
+              className="inline-flex min-h-[42px] w-full items-center justify-center gap-2 rounded-xl bg-[#181512] px-4 text-xs font-semibold text-white hover:bg-[#27272A] disabled:opacity-60"
             >
               {submitting ? (
                 <>
@@ -289,7 +364,7 @@ export const StudioReviewsModal: React.FC<StudioReviewsModalProps> = ({
                   Posting…
                 </>
               ) : (
-                'Post Review'
+                'Post Verified Review'
               )}
             </button>
           </form>
@@ -297,35 +372,35 @@ export const StudioReviewsModal: React.FC<StudioReviewsModalProps> = ({
 
         <div className="mt-4 space-y-3">
           {loading ? (
-            <div className="py-8 flex items-center justify-center gap-2 text-xs text-[#71717A]">
+            <div className="py-8 flex items-center justify-center gap-2 text-xs text-[#5C554E]">
               <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
               Loading reviews…
             </div>
           ) : reviews.length === 0 ? (
-            <p className="rounded-xl border border-dashed border-[#E4E4E7] p-6 text-center text-xs text-[#71717A]">
-              No written before-and-after notes yet. Be the first guest to review {shop.name}.
+            <p className="rounded-xl border border-dashed border-[#DDD6CA] p-6 text-center text-xs text-[#5C554E]">
+              No written guest reviews yet for {shop.name}.
             </p>
           ) : (
             reviews.map((rev) => (
               <article
                 key={rev.id}
-                className="rounded-xl border border-[#E4E4E7] bg-white p-3.5 space-y-2"
+                className="rounded-xl border border-[#DDD6CA] bg-white p-3.5 space-y-2"
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                      <span className="font-semibold text-[#09090B]">{rev.authorName}</span>
+                      <span className="font-semibold text-[#181512]">{rev.authorName}</span>
                       {rev.verifiedBooking && (
-                        <span className="inline-flex items-center gap-1 font-medium text-[#059669]">
+                        <span className="inline-flex items-center gap-1 font-medium text-[#1F6F50]">
                           <Check className="h-3 w-3" aria-hidden="true" />
-                          Verified Visit
+                          {rev.verifiedVia === 'gift' ? 'Verified Gift' : 'Verified Visit'}
                         </span>
                       )}
                     </div>
-                    <p className="text-[11px] text-[#71717A]">{rev.styleTag}</p>
+                    <p className="text-[11px] text-[#5C554E]">{rev.styleTag}</p>
                   </div>
-                  <span className="inline-flex items-center gap-0.5 text-xs font-semibold text-[#09090B] tabular-nums shrink-0">
-                    <Star className="h-3 w-3 fill-[#09090B] text-[#09090B]" aria-hidden="true" />
+                  <span className="inline-flex items-center gap-0.5 text-xs font-semibold text-[#181512] tabular-nums shrink-0">
+                    <Star className="h-3 w-3 fill-[#181512] text-[#181512]" aria-hidden="true" />
                     {rev.rating.toFixed(1)}
                   </span>
                 </div>
@@ -333,21 +408,21 @@ export const StudioReviewsModal: React.FC<StudioReviewsModalProps> = ({
                 {(rev.beforeNote || rev.afterNote) && (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
                     {rev.beforeNote && (
-                      <div className="rounded-lg bg-[#FAFAFA] border border-[#E4E4E7] px-2.5 py-1.5">
-                        <span className="font-semibold text-[#71717A]">Before: </span>
-                        <span className="text-[#09090B]">{rev.beforeNote}</span>
+                      <div className="rounded-lg bg-[#F5F2EC] border border-[#DDD6CA] px-2.5 py-1.5">
+                        <span className="font-semibold text-[#5C554E]">Before: </span>
+                        <span className="text-[#181512]">{rev.beforeNote}</span>
                       </div>
                     )}
                     {rev.afterNote && (
-                      <div className="rounded-lg bg-[#059669]/5 border border-[#059669]/20 px-2.5 py-1.5">
-                        <span className="font-semibold text-[#059669]">After: </span>
-                        <span className="text-[#09090B]">{rev.afterNote}</span>
+                      <div className="rounded-lg bg-[#1F6F50]/5 border border-[#1F6F50]/20 px-2.5 py-1.5">
+                        <span className="font-semibold text-[#1F6F50]">After: </span>
+                        <span className="text-[#181512]">{rev.afterNote}</span>
                       </div>
                     )}
                   </div>
                 )}
 
-                <p className="text-xs leading-relaxed text-[#52525B]">{rev.comment}</p>
+                <p className="text-xs leading-relaxed text-[#5C554E]">{rev.comment}</p>
               </article>
             ))
           )}

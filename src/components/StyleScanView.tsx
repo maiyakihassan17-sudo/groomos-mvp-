@@ -1,37 +1,44 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowRight,
   Camera,
   Check,
+  Loader2,
   MapPin,
   MessageCircle,
   RefreshCw,
-  RotateCcw,
+  ReceiptText,
   ShieldCheck,
   ShoppingBag,
-  SlidersHorizontal,
+  Sparkles,
   Upload,
+  Users,
   X,
 } from 'lucide-react';
 import {
   AdCampaign,
+  BarberReceiptPayload,
+  BonusStyleOption,
+  CustomerPreferencesRecord,
   FaceShape,
   Gender,
   HairGoal,
+  ProductItem,
   SavedLookItem,
   SavedScanResult,
   SavedTryOnResult,
+  ScanErrorKind,
   ScanSubMode,
   ShopCategory,
   ShopLocation,
+  StyleRecommendation,
   TouchUpReminder,
   UserLocationContext,
   VisionAnalysisResponse,
 } from '../types/groomos';
 import { SAMPLE_FACE_ASSETS } from '../data/seedData';
 import {
-  analyzeFaceAndGoal,
   formatNaira,
   mapVisionResponseToAnalysis,
   matchSponsoredAdForScan,
@@ -39,7 +46,6 @@ import {
 import {
   formatDurationLabel,
   formatPercent,
-  formatStepIndex,
   sanitizeConsumerMessage,
 } from '../utils/formatters';
 import {
@@ -47,20 +53,75 @@ import {
   rankSalonsForStyle,
   resolveActiveCityName,
 } from '../utils/locationLogic';
-import { buildWhatsAppBookingQuoteUrl } from '../utils/shareAndRetention';
-import { apiFetch } from '../utils/apiClient';
+import {
+  assignCommitmentTier,
+  buildBarberReceiptData,
+  buildWhatsAppBookingQuoteUrl,
+} from '../utils/shareAndRetention';
+import { apiFetch, readJsonSafely } from '../utils/apiClient';
+import {
+  runPortraitScan,
+  type FaceShape as ScanFaceShape,
+} from '../lib/scan-client';
+import {
+  buildRetakeGuidance,
+  type RetakeGuidance,
+} from '../hooks/usePortraitScan';
+import {
+  buildRetakePrompt,
+  buildThreeCardStyleDeck,
+  classifyScanErrorKind,
+  getDefaultHairGoalForGender,
+  normalizeConfidenceRatio,
+  ratioToConfidencePct,
+  resolveStylePreviewImage,
+  saveGuestFaceShapeDraft,
+} from '../utils/faceShapeStore';
 import { trackEvent } from '../utils/telemetry';
-import { captureVideoFrameToJpeg, compressFileToJpeg } from '../utils/imageUtils';
+import {
+  captureVideoFrameToJpeg,
+  compressFileToJpeg,
+  fetchUrlToCompressedJpeg,
+} from '../utils/imageUtils';
+import { BeforeAfterSlider } from './BeforeAfterSlider';
+import { GlowUpTimingPill } from './GlowUpTimingPill';
 import { TryOnStyleView } from './TryOnStyleView';
-import { LocationContextBar } from './LocationContextBar';
 import { VerifiedLooksHome } from './VerifiedLooksHome';
 import { ReverseStyleMatchView } from './ReverseStyleMatchView';
+import { GroomingLaneToggle } from './GroomingLaneToggle';
+import { FaceScanControls, FaceScanStencilOverlay } from './FaceScanStencilOverlay';
+import { AskFriendModal } from './AskFriendModal';
+import { BarberReceiptModal } from './BarberReceiptModal';
+import {
+  analyzePortraitCanvasLighting,
+  computeBlendedShapeLeans,
+  formatBlendedShapeLeansLabel,
+  HEADWEAR_CUE_META,
+  type HeadwearFramingCue,
+  type LightingFramingReport,
+  type StencilOption,
+} from '../utils/hybridFaceGeometry';
+import { matchCareKitForStyle } from '../utils/monetizationAndTiming';
+import {
+  buildStyleFitSpecCard,
+  filterCareKitsForLane,
+  filterSalonsForLane,
+  formatLaneLabel,
+  genderToLane,
+  laneToGender,
+  laneToHairContext,
+  resolveEffectiveGroomingLane,
+  type GroomingLane,
+} from '../utils/groomingLane';
 
 interface StyleScanViewProps {
   subMode: ScanSubMode;
   onChangeSubMode: (mode: ScanSubMode) => void;
   gender: Gender;
   onChangeGender: (g: Gender) => void;
+  groomingLane?: GroomingLane;
+  groomingLaneExplicit?: boolean;
+  onChangeGroomingLane?: (lane: GroomingLane) => void;
   faceShape: FaceShape;
   onChangeFaceShape: (s: FaceShape) => void;
   hairGoal: HairGoal;
@@ -77,21 +138,40 @@ interface StyleScanViewProps {
   reminders: TouchUpReminder[];
   onAddReminder: (reminder: TouchUpReminder) => void;
   campaigns: AdCampaign[];
+  registeredPreferences?: CustomerPreferencesRecord | null;
+  onRegisterFaceShape?: (update: {
+    faceShape: FaceShape;
+    confidenceRatio: number;
+    source: 'gemini' | 'manual';
+    lastScannedAt: string;
+    gender: Gender;
+    groomingLane?: GroomingLane;
+  }) => void;
   onFindStylists: (styleTag: string) => void;
   onBookStyleHere: (shopId: string, serviceId: string, styleName: string) => void;
   onShopStyleNeeds: (category: Exclude<ShopCategory, 'All'>, styleTag: string) => void;
   onSponsoredClick: (campaignId: string, category: Exclude<ShopCategory, 'All'>) => void;
   onNotify: (message: string, tone?: 'emerald' | 'amber' | 'cobalt' | 'obsidian') => void;
+  products?: ProductItem[];
+  creatorRef?: string | null;
+  onAddToCart?: (product: ProductItem) => void;
 }
 
-const FACE_SHAPES: FaceShape[] = ['Oval', 'Round', 'Square', 'Diamond', 'Heart', 'Oblong'];
-const HAIR_GOALS: HairGoal[] = ['Protective/Long', 'Sharp/Executive', 'Low Maintenance'];
+interface PreviewEntry {
+  status: 'loading' | 'ready' | 'fallback';
+  afterDataUrl?: string;
+  note?: string;
+  capacityUnavailable?: boolean;
+}
 
 export const StyleScanView: React.FC<StyleScanViewProps> = ({
   subMode,
   onChangeSubMode,
   gender,
   onChangeGender,
+  groomingLane: propGroomingLane,
+  groomingLaneExplicit = false,
+  onChangeGroomingLane,
   faceShape,
   onChangeFaceShape,
   hairGoal,
@@ -108,18 +188,42 @@ export const StyleScanView: React.FC<StyleScanViewProps> = ({
   reminders,
   onAddReminder,
   campaigns,
+  registeredPreferences,
+  onRegisterFaceShape,
   onFindStylists,
   onBookStyleHere,
   onShopStyleNeeds,
   onSponsoredClick,
   onNotify,
+  products = [],
+  creatorRef = null,
+  onAddToCart,
 }) => {
   const [isCameraOpen, setIsCameraOpen] = useState(false);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [stencil, setStencil] = useState<StencilOption>('Oval');
+  const [activeCue, setActiveCue] = useState<HeadwearFramingCue | null>(null);
+  const [lightingReport, setLightingReport] = useState<LightingFramingReport | null>(null);
+  const [showAskFriend, setShowAskFriend] = useState(false);
+  const [activeReceipt, setActiveReceipt] = useState<BarberReceiptPayload | null>(null);
+  const [explicitLaneOverride, setExplicitLaneOverride] = useState<GroomingLane | null>(null);
   const [scanError, setScanError] = useState<string | null>(null);
+  const [scanErrorKind, setScanErrorKind] = useState<ScanErrorKind | null>(null);
+  const [retakeGuidance, setRetakeGuidance] = useState<RetakeGuidance>({
+    needsRetake: false,
+    headline: '',
+    tips: [],
+  });
   const [photoImgFailed, setPhotoImgFailed] = useState(false);
   const [consentAction, setConsentAction] = useState<'camera' | 'upload' | null>(null);
   const [hasConsented, setHasConsented] = useState(false);
+  const [activeRecId, setActiveRecId] = useState<string | null>(null);
+  const [previewMap, setPreviewMap] = useState<Record<string, PreviewEntry>>({});
+  const [lastScannedPayload, setLastScannedPayload] = useState<{
+    base64: string;
+    mimeType: 'image/jpeg';
+    dataUrl: string;
+  } | null>(null);
   const [pendingRetryPayload, setPendingRetryPayload] = useState<{
     base64: string;
     mimeType: 'image/jpeg';
@@ -130,13 +234,21 @@ export const StyleScanView: React.FC<StyleScanViewProps> = ({
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const activeAbortRef = useRef<AbortController | null>(null);
+  const previewAbortRef = useRef<AbortController | null>(null);
+  const previewCapacityDownRef = useRef(false);
+  const requestSeqRef = useRef(0);
 
   const sampleAsset = SAMPLE_FACE_ASSETS[gender];
+  const activeCity = resolveActiveCityName(userLocation);
 
   const cancelInFlight = () => {
     if (activeAbortRef.current) {
       activeAbortRef.current.abort();
       activeAbortRef.current = null;
+    }
+    if (previewAbortRef.current) {
+      previewAbortRef.current.abort();
+      previewAbortRef.current = null;
     }
   };
 
@@ -157,93 +269,302 @@ export const StyleScanView: React.FC<StyleScanViewProps> = ({
     };
   }, []);
 
+  const requestLookPreview = async (
+    rec: StyleRecommendation,
+    selfieBase64: string,
+    selfieMimeType: 'image/jpeg',
+    targetGender: Gender
+  ) => {
+    const existing = previewMap[rec.id];
+    if (existing?.status === 'ready' || existing?.status === 'loading') return;
+
+    if (previewCapacityDownRef.current) {
+      setPreviewMap((prev) => ({
+        ...prev,
+        [rec.id]: {
+          status: 'fallback',
+          capacityUnavailable: true,
+          note: 'Comparing your portrait side-by-side with this matched style.',
+        },
+      }));
+      return;
+    }
+
+    if (previewAbortRef.current) {
+      previewAbortRef.current.abort();
+    }
+    const controller = new AbortController();
+    previewAbortRef.current = controller;
+
+    setPreviewMap((prev) => ({
+      ...prev,
+      [rec.id]: { status: 'loading' },
+    }));
+
+    const timeoutId = window.setTimeout(() => controller.abort(), 35000);
+    try {
+      const refImageUrl = resolveStylePreviewImage(rec.styleTag || rec.name, targetGender);
+      const refCompressed = await fetchUrlToCompressedJpeg(refImageUrl, 1024, 0.84);
+
+      const response = await apiFetch('/api/virtual-tryon', {
+        method: 'POST',
+        signal: controller.signal,
+        body: JSON.stringify({
+          selfieBase64,
+          selfieMimeType,
+          referenceBase64: refCompressed.base64,
+          referenceMimeType: refCompressed.mimeType,
+          gender: targetGender,
+        }),
+      });
+
+      const safe = await readJsonSafely<{ previewDataUrl?: string; error?: string; code?: string }>(
+        response,
+        'Showing style reference side-by-side.'
+      );
+
+      if (previewAbortRef.current !== controller) return;
+
+      if (safe.ok && safe.data?.previewDataUrl) {
+        setPreviewMap((prev) => ({
+          ...prev,
+          [rec.id]: { status: 'ready', afterDataUrl: safe.data!.previewDataUrl },
+        }));
+      } else {
+        const capacityUnavailable =
+          safe.status === 429 ||
+          safe.status === 503 ||
+          safe.errorCode === 'PREVIEW_CAPACITY_UNAVAILABLE';
+        if (capacityUnavailable) {
+          previewCapacityDownRef.current = true;
+        }
+        setPreviewMap((prev) => ({
+          ...prev,
+          [rec.id]: {
+            status: 'fallback',
+            capacityUnavailable,
+            note: 'Comparing your portrait side-by-side with this matched style.',
+          },
+        }));
+      }
+    } catch {
+      if (previewAbortRef.current !== controller) return;
+      setPreviewMap((prev) => ({
+        ...prev,
+        [rec.id]: {
+          status: 'fallback',
+          note: 'Showing your photo alongside this recommended style.',
+        },
+      }));
+    } finally {
+      window.clearTimeout(timeoutId);
+      if (previewAbortRef.current === controller) {
+        previewAbortRef.current = null;
+      }
+    }
+  };
+
+  const toTitleFaceShape = (raw: ScanFaceShape): FaceShape =>
+    (raw.charAt(0).toUpperCase() + raw.slice(1)) as FaceShape;
+
   const runServerAnalysis = async (
     base64: string,
     mimeType: 'image/jpeg',
     previewDataUrl: string
   ) => {
     cancelInFlight();
+    const seq = ++requestSeqRef.current;
     const controller = new AbortController();
     activeAbortRef.current = controller;
 
+    const autoGoal = getDefaultHairGoalForGender(gender);
     setIsAnalyzing(true);
     setScanError(null);
+    setScanErrorKind(null);
+    setRetakeGuidance({ needsRetake: false, headline: '', tips: [] });
+    setPreviewMap({});
     setPendingRetryPayload({ base64, mimeType, dataUrl: previewDataUrl });
-    trackEvent('scan_started', undefined, { gender, hairGoal });
+    trackEvent('scan_started', undefined, { gender, hairGoal: autoGoal });
 
-    const timeoutId = window.setTimeout(() => controller.abort(), 35000);
+    // Zero-quota on-device lighting/framing pre-check before calling /api/scan
+    void analyzePortraitCanvasLighting(previewDataUrl).then((report) => {
+      if (seq === requestSeqRef.current && report) {
+        setLightingReport(report);
+      }
+    });
+
+    const timeoutId = window.setTimeout(() => controller.abort(), 24000);
 
     try {
-      const response = await apiFetch('/api/analyze-face', {
-        method: 'POST',
+      const forcedLane =
+        explicitLaneOverride ?? (groomingLaneExplicit ? propGroomingLane : undefined) ?? undefined;
+      const result = await runPortraitScan({
+        preparedBase64: base64,
+        preparedMime: mimeType,
+        hairContext:
+          propGroomingLane
+            ? laneToHairContext(propGroomingLane)
+            : registeredPreferences?.hairContext ?? laneToHairContext(genderToLane(gender)),
+        groomingLane:
+          forcedLane ?? propGroomingLane ?? registeredPreferences?.groomingLane ?? undefined,
+        explicitLaneOverride: forcedLane,
         signal: controller.signal,
-        body: JSON.stringify({
-          imageBase64: base64,
-          mimeType,
-          gender,
-          hairGoal,
-        }),
       });
 
-      const payload = (await response.json()) as Partial<VisionAnalysisResponse> & {
-        error?: string;
-      };
+      // Ignore stale responses or aborted scans
+      if (seq !== requestSeqRef.current || activeAbortRef.current !== controller) {
+        return;
+      }
 
-      if (!response.ok) {
-        throw new Error(
-          sanitizeConsumerMessage(
-            payload.error || '',
-            'Could not analyze this photo right now. Try better lighting or select manually.'
+      if (!result.ok) {
+        if (result.code === 'SCAN_CANCELLED') {
+          setScanErrorKind('timeout');
+          setScanError('Analysis took too long. Tap Try Again with even lighting.');
+          return;
+        }
+        const kind = classifyScanErrorKind(result.status, result.code);
+        setScanErrorKind(kind);
+        const guidance = buildRetakeGuidance(result.quality_flags ?? [], 0, false);
+        if (kind === 'low_confidence' || kind === 'framing_failed') {
+          setRetakeGuidance(guidance);
+          setScanError(buildRetakePrompt(result.message));
+        } else {
+          setScanError(
+            sanitizeConsumerMessage(
+              result.message || '',
+              'Could not analyze this photo right now. Please try again in brighter light.'
+            )
+          );
+        }
+        return;
+      }
+
+      const confidenceRatio = normalizeConfidenceRatio(result.confidence);
+      const confidencePct = ratioToConfidencePct(confidenceRatio);
+      const guidance = buildRetakeGuidance(
+        result.quality_flags ?? [],
+        confidenceRatio,
+        result.auto_committed
+      );
+      setRetakeGuidance(guidance);
+
+      if (!result.auto_committed || guidance.needsRetake) {
+        // Honest confidence gating (< 0.80): surface FLAG_COPY tips without overwriting saved shape
+        setScanErrorKind(result.quality_flags.length > 0 ? 'framing_failed' : 'low_confidence');
+        setScanError(
+          buildRetakePrompt(
+            guidance.tips[0] ||
+              `Confidence was ${confidencePct}%. Move to brighter light and center your face.`
           )
         );
+        return;
       }
 
-      if (
-        !payload.faceShape ||
-        !payload.proportionSummary ||
-        !Array.isArray(payload.recommendedStyles) ||
-        payload.recommendedStyles.length === 0
-      ) {
-        throw new Error('Could not read face proportions clearly. Please retake your photo.');
+      const titleShape = toTitleFaceShape(result.face_shape);
+      const rawStyles =
+        Array.isArray(result.recommended_styles) && result.recommended_styles.length > 0
+          ? result.recommended_styles
+          : [];
+      if (rawStyles.length === 0) {
+        setScanErrorKind('malformed_response');
+        setScanError(
+          buildRetakePrompt('Could not read face structure clearly. Please retake in brighter light.')
+        );
+        return;
       }
 
+      const detectedLane = resolveEffectiveGroomingLane({
+        explicitLaneOverride:
+          explicitLaneOverride ?? (groomingLaneExplicit ? propGroomingLane : null),
+        subjectPresentation: result.subject_presentation,
+        presentationConfidence: result.presentation_confidence,
+        facialHairDetected: result.facial_hair_detected,
+        registeredLane:
+          result.grooming_lane ?? propGroomingLane ?? registeredPreferences?.groomingLane,
+        fallbackContext: gender,
+      });
+      const resolvedGender = laneToGender(detectedLane);
+      const resolvedGoal = getDefaultHairGoalForGender(resolvedGender);
+
+      const lastScannedAt = result.last_scanned_at || new Date().toISOString();
       const mapped = mapVisionResponseToAnalysis(
-        payload as VisionAnalysisResponse,
-        gender,
-        hairGoal
+        {
+          faceShape: titleShape,
+          confidence: confidencePct,
+          proportionSummary: result.proportion_summary,
+          recommendedStyles: rawStyles,
+        } as VisionAnalysisResponse,
+        resolvedGender,
+        resolvedGoal
       );
+      mapped.groomingLane = detectedLane;
+      mapped.subjectPresentation = result.subject_presentation;
+      mapped.presentationConfidence = result.presentation_confidence;
+      mapped.facialHairDetected = result.facial_hair_detected;
+      mapped.confidenceRatio = confidenceRatio;
+      mapped.framingOk = !guidance.needsRetake;
+      mapped.savedToProfile = result.saved_to_profile || true;
+      mapped.lastScannedAt = lastScannedAt;
 
+      onChangeGender(resolvedGender);
+      onChangeHairGoal(resolvedGoal);
       onChangeFaceShape(mapped.faceShape);
       onSaveScan({
         analysis: mapped,
         previewDataUrl,
-        analyzedAtIso: new Date().toISOString(),
+        analyzedAtIso: lastScannedAt,
       });
-      setPhotoImgFailed(false);
+
+      void saveGuestFaceShapeDraft({
+        faceShape: mapped.faceShape,
+        confidenceRatio,
+        confidencePct,
+        source: 'gemini',
+        gender: resolvedGender,
+        hairGoal: resolvedGoal,
+        lastScannedAt,
+      });
+      onRegisterFaceShape?.({
+        faceShape: mapped.faceShape,
+        confidenceRatio,
+        source: 'gemini',
+        lastScannedAt,
+        gender: resolvedGender,
+        groomingLane: detectedLane,
+      });
+
+      const deck = buildThreeCardStyleDeck(mapped, resolvedGender, detectedLane);
+      setActiveRecId(deck[0]?.id ?? null);
+      setLastScannedPayload({ base64, mimeType, dataUrl: previewDataUrl });
       setPendingRetryPayload(null);
+      setPhotoImgFailed(false);
+
       trackEvent('scan_completed', mapped.confidence, {
         faceShape: mapped.faceShape,
-        gender,
+        gender: resolvedGender,
       });
-      trackEvent('style_matched', mapped.recommendations.length, {
-        source: 'vision',
-      });
+      trackEvent('style_matched', deck.length, { source: 'vision' });
       onNotify(
-        `Detected ${mapped.faceShape} face shape (${formatPercent(mapped.confidence ?? 0)} confidence)`,
+        `Detected ${mapped.faceShape} face · ${formatLaneLabel(detectedLane)} lane`,
         'emerald'
       );
-    } catch (err: unknown) {
-      if (activeAbortRef.current !== controller) {
-        return; // Cancelled by a newer request or mode switch
+
+      // Automatically start visual preview for the #1 recommended style
+      if (deck[0]) {
+        void requestLookPreview(deck[0], base64, mimeType, resolvedGender);
       }
+    } catch (err: unknown) {
+      if (seq !== requestSeqRef.current || activeAbortRef.current !== controller) return;
       const isAbort = err instanceof DOMException && err.name === 'AbortError';
-      const fallback = isAbort
-        ? 'Analysis took too long. Tap Try Again or choose your face shape manually.'
-        : 'Unable to analyze this photo right now. Please try again or select manually.';
-      const msg = isAbort
-        ? fallback
-        : sanitizeConsumerMessage(err instanceof Error ? err.message : '', fallback);
-      setScanError(msg);
+      setScanErrorKind(isAbort ? 'timeout' : 'network');
+      setScanError(
+        isAbort
+          ? 'Analysis took too long. Tap Try Again with even lighting.'
+          : sanitizeConsumerMessage(
+              err instanceof Error ? err.message : '',
+              'Unable to analyze this photo right now. Please try again.'
+            )
+      );
     } finally {
       window.clearTimeout(timeoutId);
       if (activeAbortRef.current === controller) {
@@ -260,9 +581,7 @@ export const StyleScanView: React.FC<StyleScanViewProps> = ({
       !navigator.mediaDevices ||
       !navigator.mediaDevices.getUserMedia
     ) {
-      setScanError(
-        'Live camera is unavailable in this browser. Upload a selfie or select your face shape below.'
-      );
+      setScanError('Live camera is unavailable in this browser. Upload a clear selfie instead.');
       return;
     }
 
@@ -287,8 +606,8 @@ export const StyleScanView: React.FC<StyleScanViewProps> = ({
         (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError');
       setScanError(
         isDenied
-          ? 'Camera access is turned off. Enable it in browser settings, upload a selfie, or choose manually.'
-          : 'No camera detected. Upload a selfie or select your face shape manually.'
+          ? 'Camera access is turned off. Enable it in browser settings or upload a selfie.'
+          : 'No camera detected. Upload a clear selfie to scan your face automatically.'
       );
       setIsCameraOpen(false);
     }
@@ -342,7 +661,7 @@ export const StyleScanView: React.FC<StyleScanViewProps> = ({
 
     const validTypes = ['image/jpeg', 'image/png', 'image/webp'];
     if (!validTypes.includes(file.type)) {
-      setScanError('Please upload a JPG, PNG, or WebP portrait image.');
+      setScanError('Please upload a JPG, PNG, or WebP portrait photo.');
       return;
     }
 
@@ -358,28 +677,31 @@ export const StyleScanView: React.FC<StyleScanViewProps> = ({
     }
   };
 
+  const handleTrySampleScan = async () => {
+    setScanError(null);
+    stopCameraStream();
+    setIsCameraOpen(false);
+    try {
+      const compressed = await fetchUrlToCompressedJpeg(sampleAsset.image, 1024, 0.85);
+      await runServerAnalysis(compressed.base64, compressed.mimeType, compressed.dataUrl);
+    } catch {
+      setScanError('Could not load the sample photo right now. Please upload a photo instead.');
+    }
+  };
+
   const handleNewScan = () => {
     cancelInFlight();
     stopCameraStream();
     setIsCameraOpen(false);
     setIsAnalyzing(false);
     setScanError(null);
+    setScanErrorKind(null);
     setPendingRetryPayload(null);
+    setLastScannedPayload(null);
+    setPreviewMap({});
+    setActiveRecId(null);
     setPhotoImgFailed(false);
     onSaveScan(null);
-  };
-
-  const handleUseSampleProfile = () => {
-    cancelInFlight();
-    stopCameraStream();
-    setIsCameraOpen(false);
-    setIsAnalyzing(false);
-    setScanError(null);
-    setPendingRetryPayload(null);
-    setPhotoImgFailed(false);
-    onSaveScan(null);
-    onChangeFaceShape(sampleAsset.faceShape);
-    onChangeHairGoal(sampleAsset.hairGoal);
   };
 
   const handleRetryScan = () => {
@@ -391,38 +713,130 @@ export const StyleScanView: React.FC<StyleScanViewProps> = ({
       );
     } else {
       setScanError(null);
+      setScanErrorKind(null);
       requestCameraWithConsent();
     }
   };
 
-  // Manual selections NEVER display an AI confidence score
-  const activeAnalysis = savedScan
-    ? savedScan.analysis
-    : analyzeFaceAndGoal(gender, faceShape, hairGoal);
-  const isVisionScan = activeAnalysis.source === 'gemini' && typeof activeAnalysis.confidence === 'number';
+  const hasAutoResult = Boolean(savedScan && savedScan.analysis.source === 'gemini');
+  const activeAnalysis = hasAutoResult ? savedScan!.analysis : null;
 
-  const activeCity = resolveActiveCityName(userLocation);
-  const activePortrait = savedScan?.previewDataUrl ?? sampleAsset.image;
+  const activeLane: GroomingLane =
+    explicitLaneOverride ??
+    (groomingLaneExplicit && propGroomingLane ? propGroomingLane : null) ??
+    activeAnalysis?.groomingLane ??
+    propGroomingLane ??
+    registeredPreferences?.groomingLane ??
+    genderToLane(gender);
+  const activeGenderForLane: Gender = laneToGender(activeLane);
+
+  const laneLocations = useMemo(
+    () => filterSalonsForLane(locations, activeLane),
+    [locations, activeLane]
+  );
+
+  const laneProducts = useMemo(
+    () => filterCareKitsForLane(products, activeLane),
+    [products, activeLane]
+  );
+
+  const threeCardDeck = useMemo(
+    () =>
+      activeAnalysis
+        ? buildThreeCardStyleDeck(activeAnalysis, activeGenderForLane, activeLane)
+        : [],
+    [activeAnalysis, activeGenderForLane, activeLane]
+  );
+
+  const selectedRec = useMemo(() => {
+    if (threeCardDeck.length === 0) return null;
+    return threeCardDeck.find((item) => item.id === activeRecId) ?? threeCardDeck[0];
+  }, [threeCardDeck, activeRecId]);
+
+  const selectedPreview: PreviewEntry | undefined = selectedRec
+    ? previewMap[selectedRec.id]
+    : undefined;
+
+  const selectedSpecCard = useMemo(() => {
+    if (!selectedRec || !activeAnalysis) return null;
+    return buildStyleFitSpecCard({
+      styleName: selectedRec.name,
+      faceShape: activeAnalysis.faceShape,
+      lane: activeLane,
+      beardDetected: activeAnalysis.facialHairDetected,
+      priceNgn: selectedRec.priceNgn,
+      durationLabel: selectedRec.durationLabel,
+    });
+  }, [selectedRec, activeAnalysis, activeLane]);
+
+  const handleManualLaneSwitch = (nextLane: GroomingLane) => {
+    setExplicitLaneOverride(nextLane);
+    const nextGender = laneToGender(nextLane);
+    onChangeGender(nextGender);
+    onChangeGroomingLane?.(nextLane);
+    if (activeAnalysis && savedScan) {
+      const updatedAnalysis = {
+        ...activeAnalysis,
+        gender: nextGender,
+        groomingLane: nextLane,
+      };
+      onSaveScan({
+        ...savedScan,
+        analysis: updatedAnalysis,
+      });
+      const updatedDeck = buildThreeCardStyleDeck(updatedAnalysis, nextGender, nextLane);
+      setActiveRecId(updatedDeck[0]?.id ?? null);
+      onRegisterFaceShape?.({
+        faceShape: updatedAnalysis.faceShape,
+        confidenceRatio: updatedAnalysis.confidenceRatio ?? 0.85,
+        source: updatedAnalysis.source,
+        lastScannedAt: updatedAnalysis.lastScannedAt ?? new Date().toISOString(),
+        gender: nextGender,
+        groomingLane: nextLane,
+      });
+    }
+    onNotify(`Switched matches to ${formatLaneLabel(nextLane)} lane`, 'obsidian');
+  };
+
+  const isSavedToProfile = Boolean(
+    activeAnalysis?.savedToProfile ||
+      (activeAnalysis &&
+        registeredPreferences?.faceShape === activeAnalysis.faceShape &&
+        registeredPreferences.lastScannedAt)
+  );
+
   const sponsoredAd = matchSponsoredAdForScan(
     campaigns,
-    activeAnalysis.gender,
-    activeAnalysis.faceShape
+    activeAnalysis?.gender ?? gender,
+    activeAnalysis?.faceShape ?? faceShape
   );
+
+  const handleSelectRecommendation = (rec: StyleRecommendation) => {
+    setActiveRecId(rec.id);
+    if (lastScannedPayload && !previewMap[rec.id]) {
+      void requestLookPreview(
+        rec,
+        lastScannedPayload.base64,
+        lastScannedPayload.mimeType,
+        gender
+      );
+    }
+  };
 
   return (
     <section aria-labelledby="scan-heading" className="space-y-6">
       {/* Sub-Mode Toggle & Gender Track */}
-      <div className="flex flex-col gap-2.5 border-b border-[#E4E4E7] pb-4 sm:flex-row sm:items-center sm:justify-between">
+      <div className="flex flex-col gap-2.5 border-b border-[#DDD6CA] pb-4 sm:flex-row sm:items-center sm:justify-between">
         <div
           role="tablist"
           aria-label="Explore mode"
-          className="flex w-full sm:w-fit items-center gap-1 overflow-x-auto rounded-xl border border-[#E4E4E7] bg-[#F4F4F5] p-1"
+          className="flex w-full sm:w-fit items-center gap-1 overflow-x-auto rounded-xl border border-[#DDD6CA] bg-[#EAE5DC] p-1"
         >
           {(
             [
               { id: 'verified-looks', label: 'Verified' },
               { id: 'reverse-match', label: 'Screenshot' },
-              { id: 'face-shape', label: 'Face Guide' },
+              { id: 'face-shape', label: 'Face Scan' },
               { id: 'virtual-tryon', label: 'Try On' },
             ] as Array<{ id: ScanSubMode; label: string }>
           ).map((tab) => {
@@ -442,10 +856,10 @@ export const StyleScanView: React.FC<StyleScanViewProps> = ({
                   setIsAnalyzing(false);
                   onChangeSubMode(tab.id);
                 }}
-                className={`min-h-[38px] flex-1 sm:flex-none shrink-0 rounded-lg px-2.5 sm:px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                className={`min-h-[38px] flex-1 sm:flex-none shrink-0 rounded-lg px-2.5 sm:px-3.5 py-1.5 text-xs font-medium transition-colors duration-200 whitespace-nowrap ${
                   active
-                    ? 'bg-white text-[#09090B] shadow-sm'
-                    : 'text-[#71717A] hover:text-[#09090B]'
+                    ? 'bg-white text-[#181512] shadow-sm'
+                    : 'text-[#5C554E] hover:text-[#181512]'
                 }`}
               >
                 {tab.label}
@@ -454,83 +868,67 @@ export const StyleScanView: React.FC<StyleScanViewProps> = ({
           })}
         </div>
 
-        <div
-          role="group"
-          aria-label="Style track"
-          className="inline-flex w-fit items-center rounded-xl border border-[#E4E4E7] bg-[#F4F4F5] p-1 shrink-0"
-        >
-          <button
-            type="button"
-            onClick={() => {
-              cancelInFlight();
-              setIsAnalyzing(false);
-              if (savedScan && savedScan.analysis.gender !== 'women') {
-                onSaveScan(null);
-              }
-              onChangeGender('women');
-              setPhotoImgFailed(false);
-            }}
-            aria-pressed={gender === 'women'}
-            className={`min-h-[38px] rounded-lg px-4 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-              gender === 'women'
-                ? 'bg-white text-[#09090B] shadow-sm'
-                : 'text-[#71717A] hover:text-[#09090B]'
-            }`}
-          >
-            Women
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              cancelInFlight();
-              setIsAnalyzing(false);
-              if (savedScan && savedScan.analysis.gender !== 'men') {
-                onSaveScan(null);
-              }
-              onChangeGender('men');
-              setPhotoImgFailed(false);
-            }}
-            aria-pressed={gender === 'men'}
-            className={`min-h-[38px] rounded-lg px-4 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-              gender === 'men'
-                ? 'bg-white text-[#09090B] shadow-sm'
-                : 'text-[#71717A] hover:text-[#09090B]'
-            }`}
-          >
-            Men
-          </button>
-        </div>
+        <GroomingLaneToggle
+          value={activeLane}
+          onChange={(laneOpt) => {
+            cancelInFlight();
+            stopCameraStream();
+            setIsCameraOpen(false);
+            setIsAnalyzing(false);
+            setExplicitLaneOverride(laneOpt);
+            const nextGender = laneToGender(laneOpt);
+            if (
+              savedScan &&
+              laneOpt !== 'unisex' &&
+              savedScan.analysis.groomingLane !== laneOpt
+            ) {
+              const updatedAnalysis = {
+                ...savedScan.analysis,
+                gender: nextGender,
+                groomingLane: laneOpt,
+              };
+              onSaveScan({ ...savedScan, analysis: updatedAnalysis });
+            }
+            onChangeGender(nextGender);
+            onChangeGroomingLane?.(laneOpt);
+            setPhotoImgFailed(false);
+          }}
+          ariaLabel="Grooming lane"
+          size="compact"
+          className="shrink-0"
+        />
       </div>
 
       {/* Compact Page Intro */}
       <div className="max-w-2xl">
-        <p className="text-xs font-medium text-[#71717A]">{activeCity} verified grooming</p>
+        <p className="text-xs font-medium text-[#9A5B2A]">{activeCity} verified grooming</p>
         <h1
           id="scan-heading"
-          className="mt-1 text-2xl sm:text-3xl font-bold text-[#09090B] text-balance"
+          className="mt-1 text-2xl sm:text-3xl font-bold text-[#181512] text-balance"
         >
           {subMode === 'verified-looks'
             ? `Book Verified Looks in ${activeCity}`
             : subMode === 'reverse-match'
             ? 'Screenshot-to-Book'
             : subMode === 'face-shape'
-            ? 'Face-Shape Guide'
+            ? 'Auto Face Scan'
             : 'Try On Any Hairstyle'}
         </h1>
-        <p className="mt-1.5 text-sm leading-relaxed text-[#71717A]">
+        <p className="mt-1.5 text-sm leading-relaxed text-[#5C554E]">
           {subMode === 'verified-looks'
             ? `Real ${activeCity} studios with transparent all-in ₦ pricing, live wait times, and deposit-locked chairs.`
             : subMode === 'reverse-match'
             ? `Upload an IG or TikTok hairstyle screenshot to see realistic hair packs, all-in ${activeCity} pricing, and nearby studios.`
             : subMode === 'face-shape'
-            ? `Optional portrait scan or manual shape pick matched to verified ${activeCity} studios within 25 km.`
+            ? `Take a photo or upload a selfie — GroomOS checks lighting on-device, reads your face shape blend, and matches styles to your lane.`
             : `Pair a portrait with a style reference to get honest stylist notes and a ${activeCity} hair care guide.`}
         </p>
       </div>
 
       {subMode === 'verified-looks' ? (
         <VerifiedLooksHome
-          gender={gender}
+          gender={activeGenderForLane}
+          groomingLane={activeLane}
           faceShape={faceShape}
           locations={locations}
           userLocation={userLocation}
@@ -567,594 +965,762 @@ export const StyleScanView: React.FC<StyleScanViewProps> = ({
           onBookStyleHere={onBookStyleHere}
           onShopCategory={onShopStyleNeeds}
           onNotify={onNotify}
+          products={products}
+          creatorRef={creatorRef}
+          onAddToCart={onAddToCart}
         />
-      ) : (
-        <>
-          <div className="grid grid-cols-1 gap-5 lg:grid-cols-12 lg:items-stretch">
-            {/* Left Column: Capture / Upload + Manual Fallback */}
-            <div className="lg:col-span-5 flex flex-col rounded-2xl border border-[#E4E4E7] bg-white p-5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h2 className="text-sm font-semibold text-[#09090B] whitespace-nowrap">
-                  Your portrait
+      ) : !hasAutoResult && !isAnalyzing ? (
+        /* Uncluttered Entry State: Just Scan with Camera OR Upload Photo + Stencil & Headwear Cues */
+        <div className="mx-auto max-w-md rounded-2xl border border-[#DDD6CA] bg-white p-5 sm:p-6 shadow-sm">
+          <div
+            className={`relative overflow-hidden rounded-xl bg-[#EAE5DC]/60 border border-[#DDD6CA] transition-all duration-300 ${
+              isCameraOpen ? 'aspect-[4/5]' : 'aspect-[4/3]'
+            }`}
+          >
+            {isCameraOpen ? (
+              <>
+                <video
+                  ref={videoRef}
+                  autoPlay
+                  playsInline
+                  muted
+                  aria-label="Live camera preview"
+                  className="h-full w-full object-cover -scale-x-100"
+                />
+                <FaceScanStencilOverlay
+                  stencil={stencil}
+                  isAnalyzing={false}
+                  overMedia
+                  lightingReport={lightingReport}
+                />
+                <div className="absolute bottom-3 left-3 right-3 flex items-center justify-between gap-2 z-10">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      stopCameraStream();
+                      setIsCameraOpen(false);
+                    }}
+                    className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-[#181512]/85 px-3.5 py-2 text-xs font-medium text-[#F5F2EC] backdrop-blur-sm"
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleCaptureSelfie}
+                    className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-[#9A5B2A] px-5 py-2 text-xs font-semibold text-white shadow-md hover:bg-[#824B22] transition-colors"
+                  >
+                    <Camera className="h-4 w-4" aria-hidden="true" />
+                    Capture &amp; Scan
+                  </button>
+                </div>
+              </>
+            ) : (
+              <div className="flex h-full w-full flex-col items-center justify-center p-6 text-center">
+                <div className="flex h-14 w-14 items-center justify-center rounded-2xl border border-[#DDD6CA] bg-white/90 text-[#9A5B2A] shadow-sm">
+                  <Camera className="h-6 w-6" aria-hidden="true" />
+                </div>
+                <h2 className="mt-3.5 text-base font-semibold text-[#181512]">
+                  Scan your face automatically
                 </h2>
-                {savedScan ? (
-                  <button
-                    type="button"
-                    onClick={handleNewScan}
-                    className="inline-flex min-h-[36px] items-center gap-1.5 text-xs font-medium text-[#09090B] hover:text-[#71717A] transition-colors whitespace-nowrap"
-                  >
-                    <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
-                    New Scan
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={handleUseSampleProfile}
-                    className="inline-flex min-h-[36px] items-center gap-1.5 text-xs font-medium text-[#71717A] hover:text-[#09090B] transition-colors whitespace-nowrap"
-                  >
-                    <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-                    Use Sample
-                  </button>
-                )}
+                <p className="mt-1.5 max-w-[260px] text-xs leading-relaxed text-[#5C554E]">
+                  Face even light inside the guide. We check framing on-device first, then match
+                  styles strictly to your lane.
+                </p>
               </div>
+            )}
+          </div>
 
-              <div className="mt-3 relative overflow-hidden rounded-xl bg-[#FAFAFA] aspect-square border border-[#F4F4F5]">
-                {isCameraOpen ? (
-                  <>
-                    <video
-                      ref={videoRef}
-                      autoPlay
-                      playsInline
-                      muted
-                      aria-label="Live camera preview"
-                      className="h-full w-full object-cover -scale-x-100"
-                    />
-                    <svg
-                      aria-hidden="true"
-                      viewBox="0 0 300 300"
-                      className="pointer-events-none absolute inset-0 h-full w-full"
-                    >
-                      <ellipse
-                        cx="150"
-                        cy="142"
-                        rx="66"
-                        ry="92"
-                        fill="none"
-                        stroke="#FFFFFF"
-                        strokeOpacity="0.9"
-                        strokeWidth="2"
-                        strokeDasharray="6 5"
-                      />
-                    </svg>
+          <FaceScanControls
+            stencil={stencil}
+            onSelectStencil={setStencil}
+            activeCue={activeCue}
+            onToggleCue={(cue) => setActiveCue((prev) => (prev === cue ? null : cue))}
+            disabled={isAnalyzing}
+          />
 
-                    <div className="absolute bottom-3 left-3 right-3 flex items-center justify-between gap-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          stopCameraStream();
-                          setIsCameraOpen(false);
-                        }}
-                        className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-[#09090B]/85 px-3.5 py-2 text-xs font-medium text-white backdrop-blur-sm"
-                      >
-                        <X className="h-3.5 w-3.5" aria-hidden="true" />
-                        Cancel
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleCaptureSelfie}
-                        className="inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-white px-4 py-2 text-xs font-semibold text-[#09090B] shadow-md"
-                      >
-                        <Camera className="h-4 w-4" aria-hidden="true" />
-                        Capture
-                      </button>
-                    </div>
-                  </>
-                ) : (
-                  <>
-                    {!photoImgFailed ? (
-                      <img
-                        src={activePortrait}
-                        alt={
-                          savedScan?.previewDataUrl
-                            ? `Scanned portrait (${activeAnalysis.faceShape})`
-                            : `Sample ${sampleAsset.label} portrait`
-                        }
-                        referrerPolicy="no-referrer"
-                        onError={() => setPhotoImgFailed(true)}
-                        className="h-full w-full object-cover object-top"
-                      />
-                    ) : (
-                      <div className="flex h-full w-full flex-col items-center justify-center gap-2 p-6 text-center">
-                        <Camera className="h-7 w-7 text-[#71717A]" aria-hidden="true" />
-                        <p className="text-sm font-medium text-[#09090B]">{sampleAsset.label}</p>
-                      </div>
-                    )}
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/jpeg,image/png,image/webp"
+            onChange={handleFileChange}
+            disabled={isAnalyzing}
+            className="sr-only"
+            id="face-photo-upload"
+          />
 
-                    <svg
-                      aria-hidden="true"
-                      viewBox="0 0 300 300"
-                      className="pointer-events-none absolute inset-0 h-full w-full"
-                    >
-                      <ellipse
-                        cx="150"
-                        cy="132"
-                        rx="56"
-                        ry="80"
-                        fill="none"
-                        stroke="#FFFFFF"
-                        strokeOpacity="0.55"
-                        strokeWidth="1.25"
-                        strokeDasharray="6 4"
-                      />
-                      <line
-                        x1="106"
-                        y1="212"
-                        x2="194"
-                        y2="212"
-                        stroke="#059669"
-                        strokeOpacity="0.85"
-                        strokeWidth="1.5"
-                      />
-                    </svg>
+          <div className="mt-4 grid grid-cols-2 gap-2.5">
+            <button
+              type="button"
+              onClick={requestCameraWithConsent}
+              className="flex min-h-[48px] items-center justify-center gap-2 rounded-xl bg-[#9A5B2A] px-3 py-2.5 text-xs font-semibold text-white hover:bg-[#824B22] active:scale-[0.98] transition-all duration-200 whitespace-nowrap"
+            >
+              <Camera className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>Scan Camera</span>
+            </button>
+            <button
+              type="button"
+              onClick={requestUploadWithConsent}
+              className="flex min-h-[48px] items-center justify-center gap-2 rounded-xl border border-[#DDD6CA] bg-white px-3 py-2.5 text-xs font-semibold text-[#181512] hover:bg-[#EAE5DC]/60 active:scale-[0.98] transition-all duration-200 whitespace-nowrap"
+            >
+              <Upload className="h-4 w-4 shrink-0 text-[#5C554E]" aria-hidden="true" />
+              <span>Upload Photo</span>
+            </button>
+          </div>
 
-                    <div className="absolute bottom-2.5 left-2.5 right-2.5 flex items-center justify-between gap-2 rounded-lg bg-[#09090B]/80 px-3 py-1.5 text-xs text-white backdrop-blur-sm">
-                      <span className="truncate font-medium">
-                        {isVisionScan
-                          ? `${activeAnalysis.faceShape} face`
-                          : sampleAsset.label.replace(/\s*Face$/i, '')}
-                      </span>
-                      <span className="tabular-nums text-white/85 whitespace-nowrap shrink-0">
-                        {isVisionScan
-                          ? formatPercent(activeAnalysis.confidence ?? 0)
-                          : 'Manual selection'}
-                      </span>
-                    </div>
-                  </>
-                )}
+          <div className="mt-3 flex items-center justify-between gap-2 text-[11px] text-[#5C554E]">
+            <span>EXIF stripped on-device · Never stored</span>
+            <button
+              type="button"
+              onClick={() => void handleTrySampleScan()}
+              className="font-semibold text-[#9A5B2A] underline underline-offset-4 hover:text-[#824B22] whitespace-nowrap"
+            >
+              Try sample
+            </button>
+          </div>
+
+          {consentAction && (
+            <div
+              role="dialog"
+              aria-label="Photo privacy consent"
+              className="mt-4 rounded-xl border border-[#DDD6CA] bg-[#F5F2EC] p-4 space-y-2.5"
+            >
+              <div className="flex items-start gap-2">
+                <ShieldCheck className="h-4 w-4 text-[#1F6F50] shrink-0 mt-0.5" aria-hidden="true" />
+                <div className="text-xs leading-relaxed text-[#181512]">
+                  <p className="font-semibold">Before we scan your photo</p>
+                  <p className="mt-0.5 text-[#5C554E]">
+                    Location and camera metadata are removed on your device first. Your portrait is
+                    analyzed live and never saved on our servers.
+                  </p>
+                </div>
               </div>
-
-              {/* Camera & Upload Triggers (Consent-gated) */}
-              <div className="mt-3 grid grid-cols-2 gap-2">
+              <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={requestCameraWithConsent}
-                  disabled={isAnalyzing}
-                  className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl bg-[#09090B] px-3 py-2 text-xs font-medium text-white hover:bg-[#27272A] disabled:opacity-50 transition-colors whitespace-nowrap"
+                  onClick={handleConfirmConsent}
+                  className="min-h-[42px] flex-1 rounded-xl bg-[#9A5B2A] px-3 py-2 text-xs font-semibold text-white hover:bg-[#824B22]"
                 >
-                  <Camera className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>{savedScan?.previewDataUrl ? 'Retake' : 'Take Photo'}</span>
+                  Agree &amp; Continue
                 </button>
+                <button
+                  type="button"
+                  onClick={() => setConsentAction(null)}
+                  className="min-h-[42px] rounded-xl border border-[#DDD6CA] bg-white px-3 py-2 text-xs font-medium text-[#5C554E] hover:text-[#181512]"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
 
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  accept="image/jpeg,image/png,image/webp"
-                  onChange={handleFileChange}
-                  disabled={isAnalyzing}
-                  className="sr-only"
-                  id="face-photo-upload"
-                />
+          {scanError && (
+            <div
+              role="alert"
+              className={`mt-4 rounded-xl border p-3.5 text-xs ${
+                scanErrorKind === 'low_confidence' || scanErrorKind === 'framing_failed'
+                  ? 'border-[#D4A359]/55 bg-[#D4A359]/10 text-[#6F431F]'
+                  : 'border-[#A63A2B]/35 bg-[#A63A2B]/[0.06] text-[#A63A2B]'
+              }`}
+            >
+              <div className="flex items-start gap-2">
+                <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+                <div className="space-y-1">
+                  <p className="font-semibold">
+                    {scanErrorKind === 'low_confidence' || scanErrorKind === 'framing_failed'
+                      ? retakeGuidance.headline || 'Quick retake needed'
+                      : 'Could not complete scan'}
+                  </p>
+                  <p className="leading-relaxed">{scanError}</p>
+                  {(scanErrorKind === 'low_confidence' || scanErrorKind === 'framing_failed') &&
+                    retakeGuidance.tips.length > 1 && (
+                      <ul className="list-disc pl-4 space-y-0.5 text-[11px] opacity-90">
+                        {retakeGuidance.tips.map((tip) => (
+                          <li key={tip}>{tip}</li>
+                        ))}
+                      </ul>
+                    )}
+                </div>
+              </div>
+              <div className="mt-3 flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={handleRetryScan}
+                  className="min-h-[40px] rounded-xl bg-[#9A5B2A] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#824B22]"
+                >
+                  {pendingRetryPayload &&
+                  scanErrorKind !== 'low_confidence' &&
+                  scanErrorKind !== 'framing_failed'
+                    ? 'Try Again'
+                    : 'Retake Photo'}
+                </button>
                 <button
                   type="button"
                   onClick={requestUploadWithConsent}
-                  disabled={isAnalyzing}
-                  className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border border-[#E4E4E7] bg-white px-3 py-2 text-xs font-medium text-[#09090B] hover:bg-[#F4F4F5] disabled:opacity-50 transition-colors whitespace-nowrap"
+                  className="min-h-[40px] rounded-xl border border-[#DDD6CA] bg-white px-3.5 py-2 text-xs font-medium text-[#181512] hover:bg-[#F5F2EC]"
                 >
-                  <Upload className="h-4 w-4 shrink-0 text-[#71717A]" aria-hidden="true" />
-                  <span>Upload Selfie</span>
+                  Upload Another
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      ) : isAnalyzing ? (
+        /* Smooth Scanning Pulse Animation Overlay + Geometry-Matched Skeleton */
+        <div
+          role="status"
+          aria-live="polite"
+          className="mx-auto max-w-md rounded-2xl border border-[#DDD6CA] bg-white p-5 sm:p-6 shadow-sm space-y-4"
+        >
+          <div className="relative aspect-[4/5] w-full overflow-hidden rounded-xl border border-[#DDD6CA] bg-[#181512]">
+            {pendingRetryPayload?.dataUrl ? (
+              <img
+                src={pendingRetryPayload.dataUrl}
+                alt="Portrait being analyzed"
+                className="h-full w-full object-cover object-top opacity-90"
+              />
+            ) : (
+              <div className="skeleton-linen h-full w-full" aria-hidden="true" />
+            )}
+            <FaceScanStencilOverlay
+              stencil={stencil === 'Off' ? 'Oval' : stencil}
+              isAnalyzing
+              analyzingLabel="Reading forehead, cheek & jaw ratios…"
+              overMedia={Boolean(pendingRetryPayload?.dataUrl)}
+              lightingReport={lightingReport}
+            />
+          </div>
+          <div className="space-y-2 text-center">
+            <h2 className="text-base font-semibold text-[#181512]">
+              Mapping your face shape &amp; structure
+            </h2>
+            <p className="text-xs leading-relaxed text-[#5C554E]">
+              {lightingReport && lightingReport.needsRetakeHint
+                ? lightingReport.tip
+                : 'Matching styles strictly to your selected grooming lane...'}
+            </p>
+            <div className="grid grid-cols-3 gap-2 pt-1" aria-hidden="true">
+              <div className="skeleton-linen h-10 rounded-xl" />
+              <div className="skeleton-linen h-10 rounded-xl" />
+              <div className="skeleton-linen h-10 rounded-xl" />
+            </div>
+          </div>
+        </div>
+      ) : (
+        /* Automatic Results: Detected Shape & Structure + Visual Preview + 3 Recommended Styles */
+        <>
+          <div className="grid grid-cols-1 gap-5 lg:grid-cols-12 lg:items-start">
+            {/* Left Column: How It Looks On You */}
+            <div className="lg:col-span-5 rounded-2xl border border-[#DDD6CA] bg-white p-5 space-y-4">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold text-[#181512]">
+                  How it looks on you
+                </h2>
+                <button
+                  type="button"
+                  onClick={handleNewScan}
+                  className="inline-flex min-h-[36px] items-center gap-1.5 text-xs font-medium text-[#5C554E] hover:text-[#181512] transition-colors whitespace-nowrap"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                  New Scan
                 </button>
               </div>
 
-              <p className="mt-2 text-center text-[11px] text-[#71717A]">
-                Analyzed instantly, never stored. EXIF stripped on-device.
-              </p>
+              {selectedRec && selectedPreview?.status === 'ready' && selectedPreview.afterDataUrl && savedScan?.previewDataUrl ? (
+                <BeforeAfterSlider
+                  beforeSrc={savedScan.previewDataUrl}
+                  afterSrc={selectedPreview.afterDataUrl}
+                  beforeAlt="Your original portrait"
+                  afterAlt={`Preview of ${selectedRec.name} on your portrait`}
+                />
+              ) : (
+                <div className="space-y-2.5">
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div className="space-y-1.5">
+                      <div className="relative aspect-[3/4] overflow-hidden rounded-xl border border-[#DDD6CA] bg-[#F5F2EC]">
+                        {!photoImgFailed && savedScan?.previewDataUrl ? (
+                          <img
+                            src={savedScan.previewDataUrl}
+                            alt={`Your scanned portrait (${activeAnalysis!.faceShape})`}
+                            onError={() => setPhotoImgFailed(true)}
+                            className="h-full w-full object-cover object-top"
+                          />
+                        ) : (
+                          <div className="flex h-full w-full items-center justify-center p-3 text-center text-xs text-[#5C554E]">
+                            Your photo
+                          </div>
+                        )}
+                      </div>
+                      <p className="text-center text-[11px] font-medium text-[#5C554E]">Your photo</p>
+                    </div>
 
-              {/* Inline Privacy Consent Gate */}
-              {consentAction && (
-                <div
-                  role="dialog"
-                  aria-label="Photo privacy consent"
-                  className="mt-3 rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] p-4 space-y-2.5"
-                >
-                  <div className="flex items-start gap-2">
-                    <ShieldCheck className="h-4 w-4 text-[#059669] shrink-0 mt-0.5" aria-hidden="true" />
-                    <div className="text-xs leading-relaxed text-[#09090B]">
-                      <p className="font-semibold">Before we scan your photo</p>
-                      <p className="mt-0.5 text-[#71717A]">
-                        Location and camera metadata are removed on your device first. Your portrait
-                        is analyzed in real time and never saved on our servers.
+                    <div className="space-y-1.5">
+                      <div className="relative aspect-[3/4] overflow-hidden rounded-xl border border-[#DDD6CA] bg-[#F5F2EC] p-2.5 flex flex-col justify-between">
+                        {selectedSpecCard ? (
+                          <>
+                            <div className="space-y-1">
+                              <span className="inline-flex rounded-full bg-[#181512] px-2 py-0.5 text-[9px] font-semibold text-white">
+                                {formatLaneLabel(activeLane)} Spec
+                              </span>
+                              <p className="text-[11px] font-bold text-[#181512] leading-tight line-clamp-2">
+                                {selectedSpecCard.styleName}
+                              </p>
+                              <p className="text-[10px] leading-snug text-[#5C554E] line-clamp-4">
+                                {selectedSpecCard.guardOrParting}
+                              </p>
+                            </div>
+                            <div className="space-y-1 border-t border-[#DDD6CA] pt-1.5 text-[9px] text-[#5C554E]">
+                              <p className="line-clamp-2">
+                                <span className="font-semibold text-[#181512]">Fit:</span>{' '}
+                                {selectedSpecCard.beardOrHairlineNote}
+                              </p>
+                              <p className="font-semibold text-[#1F6F50] tabular-nums">
+                                {selectedSpecCard.growOutTimeline[0]?.phase}:{' '}
+                                {selectedSpecCard.growOutTimeline[1]?.phase ?? 'Week 2'} refresh
+                              </p>
+                            </div>
+                          </>
+                        ) : (
+                          <div className="flex h-full w-full items-center justify-center p-2 text-center text-[11px] text-[#5C554E]">
+                            Stylist spec card
+                          </div>
+                        )}
+                        {selectedPreview?.status === 'loading' && (
+                          <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-[#181512]/60 p-3 text-center text-white backdrop-blur-[2px]">
+                            <Loader2 className="h-5 w-5 animate-spin" aria-hidden="true" />
+                            <span className="text-[11px] font-medium">
+                              Blending on your photo...
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                      <p className="truncate text-center text-[11px] font-medium text-[#181512]">
+                        Face-matched spec
                       </p>
                     </div>
                   </div>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={handleConfirmConsent}
-                      className="min-h-[40px] flex-1 rounded-lg bg-[#09090B] px-3 py-2 text-xs font-medium text-white hover:bg-[#27272A]"
-                    >
-                      Agree &amp; Continue
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setConsentAction(null)}
-                      className="min-h-[40px] rounded-lg border border-[#E4E4E7] bg-white px-3 py-2 text-xs font-medium text-[#71717A] hover:text-[#09090B]"
-                    >
-                      Cancel
-                    </button>
-                  </div>
+
+                  {selectedSpecCard && (
+                    <div className="rounded-xl border border-[#DDD6CA] bg-[#F5F2EC] px-3 py-2 text-[11px] leading-relaxed text-[#5C554E]">
+                      {selectedSpecCard.statusNote}
+                    </div>
+                  )}
+
+                  {selectedRec &&
+                    selectedPreview?.status !== 'loading' &&
+                    !selectedPreview?.capacityUnavailable &&
+                    lastScannedPayload && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void requestLookPreview(
+                            selectedRec,
+                            lastScannedPayload.base64,
+                            lastScannedPayload.mimeType,
+                            activeGenderForLane
+                          )
+                        }
+                        className="flex min-h-[42px] w-full items-center justify-center gap-1.5 rounded-xl border border-[#DDD6CA] bg-[#F5F2EC] px-3 py-2 text-xs font-medium text-[#181512] hover:border-[#181512] transition-colors"
+                      >
+                        <Sparkles className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                        <span>
+                          {selectedPreview?.status === 'fallback'
+                            ? 'Retry AI photo blend'
+                            : 'Blend onto my photo'}
+                        </span>
+                      </button>
+                    )}
                 </div>
               )}
 
-              {/* Graceful Error Banner */}
-              {scanError && (
-                <div
-                  role="alert"
-                  className="mt-3 rounded-xl border border-[#DC2626]/25 bg-[#DC2626]/5 p-3.5 text-xs"
+              {/* Subtle Retake / Upload triggers */}
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/jpeg,image/png,image/webp"
+                onChange={handleFileChange}
+                className="sr-only"
+                id="face-photo-upload-rescan"
+              />
+              <div className="flex items-center justify-center gap-4 border-t border-[#EAE5DC] pt-3 text-xs">
+                <button
+                  type="button"
+                  onClick={requestCameraWithConsent}
+                  className="inline-flex min-h-[36px] items-center gap-1.5 font-medium text-[#181512] hover:text-[#5C554E]"
                 >
-                  <div className="flex items-start gap-2 text-[#DC2626]">
-                    <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
-                    <p className="font-medium leading-relaxed">{scanError}</p>
-                  </div>
-                  <div className="mt-2.5 flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      onClick={handleRetryScan}
-                      className="min-h-[38px] rounded-lg bg-[#09090B] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#27272A]"
-                    >
-                      Try Again
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleUseSampleProfile}
-                      className="min-h-[38px] rounded-lg border border-[#E4E4E7] bg-white px-3 py-1.5 text-xs font-medium text-[#09090B] hover:bg-[#FAFAFA]"
-                    >
-                      Use Sample
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {/* Manual Fallback */}
-              <div className="mt-5 border-t border-[#F4F4F5] pt-4">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-[#09090B]">
-                    No photo? Select manually
-                  </span>
-                  <span className="text-xs text-[#71717A]">{activeAnalysis.faceShape}</span>
-                </div>
-                <div className="mt-2 grid grid-cols-3 gap-1.5">
-                  {FACE_SHAPES.map((shape) => {
-                    const active = !savedScan && faceShape === shape;
-                    return (
-                      <button
-                        key={shape}
-                        type="button"
-                        onClick={() => {
-                          cancelInFlight();
-                          setIsAnalyzing(false);
-                          if (savedScan) onSaveScan(null);
-                          onChangeFaceShape(shape);
-                        }}
-                        aria-pressed={active}
-                        className={`min-h-[40px] rounded-lg border px-2 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-                          active
-                            ? 'border-[#09090B] bg-[#09090B] text-white'
-                            : 'border-[#E4E4E7] bg-white text-[#09090B] hover:bg-[#FAFAFA]'
-                        }`}
-                      >
-                        {shape}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Hair Goal */}
-              <div className="mt-4">
-                <div className="flex items-center gap-1.5">
-                  <SlidersHorizontal className="h-3.5 w-3.5 text-[#71717A]" aria-hidden="true" />
-                  <span className="text-xs font-semibold text-[#09090B]">Hair goal</span>
-                </div>
-                <div className="mt-2 grid grid-cols-1 sm:grid-cols-3 gap-1.5">
-                  {HAIR_GOALS.map((goal) => {
-                    const active = hairGoal === goal;
-                    return (
-                      <button
-                        key={goal}
-                        type="button"
-                        onClick={() => onChangeHairGoal(goal)}
-                        aria-pressed={active}
-                        className={`min-h-[40px] rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
-                          active
-                            ? 'border-[#09090B] bg-[#09090B] text-white'
-                            : 'border-[#E4E4E7] bg-white text-[#09090B] hover:bg-[#FAFAFA]'
-                        }`}
-                      >
-                        {goal}
-                      </button>
-                    );
-                  })}
-                </div>
+                  <Camera className="h-3.5 w-3.5" aria-hidden="true" />
+                  Retake
+                </button>
+                <span aria-hidden="true" className="text-[#DDD6CA]">·</span>
+                <button
+                  type="button"
+                  onClick={requestUploadWithConsent}
+                  className="inline-flex min-h-[36px] items-center gap-1.5 font-medium text-[#181512] hover:text-[#5C554E]"
+                >
+                  <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                  Upload another
+                </button>
               </div>
             </div>
 
-            {/* Right Column: Geometry-Matched Skeleton OR Results */}
-            <div className="lg:col-span-7 flex flex-col rounded-2xl border border-[#E4E4E7] bg-white p-5 sm:p-6">
-              {isAnalyzing ? (
-                <div
-                  role="status"
-                  aria-live="polite"
-                  aria-label="Analyzing face proportions"
-                  className="space-y-5 animate-pulse"
-                >
-                  <div className="space-y-2.5 border-b border-[#F4F4F5] pb-5">
-                    <div className="h-3 w-40 rounded bg-[#F4F4F5]" />
-                    <div className="h-6 w-3/4 rounded bg-[#E4E4E7]" />
-                    <div className="h-4 w-full rounded bg-[#F4F4F5]" />
-                    <div className="h-4 w-5/6 rounded bg-[#F4F4F5]" />
-                  </div>
-                  <div className="space-y-3">
-                    {[1, 2, 3].map((idx) => (
-                      <div key={idx} className="py-3 border-b border-[#F4F4F5] space-y-2.5">
-                        <div className="flex justify-between gap-4">
-                          <div className="h-5 w-48 rounded bg-[#E4E4E7]" />
-                          <div className="h-5 w-20 rounded bg-[#E4E4E7]" />
-                        </div>
-                        <div className="h-3.5 w-full rounded bg-[#F4F4F5]" />
-                        <div className="flex gap-2 pt-1">
-                          <div className="h-10 w-28 rounded-xl bg-[#E4E4E7]" />
-                          <div className="h-10 w-24 rounded-xl bg-[#F4F4F5]" />
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                  <p className="text-xs text-[#71717A] text-center">
-                    Analyzing jawline and hairline proportions...
-                  </p>
-                </div>
-              ) : (
-                <div className="space-y-5">
-                  {/* Proportion Summary Header */}
-                  <div className="border-b border-[#F4F4F5] pb-5">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
+            {/* Right Column: Auto-Detected Face Structure + 3 Visual Style Recommendations */}
+            <div className="lg:col-span-7 rounded-2xl border border-[#DDD6CA] bg-white p-5 sm:p-6 space-y-5">
+              {/* Unboxed Face Shape Blend & Structure Summary */}
+              <div className="border-b border-[#EAE5DC] pb-5 space-y-2.5">
+                {(() => {
+                  const leans = computeBlendedShapeLeans(
+                    activeAnalysis!.faceShape,
+                    activeAnalysis!.confidence ?? 78
+                  );
+                  return (
+                    <>
                       <div className="flex flex-wrap items-center gap-2 text-xs">
-                        {isVisionScan ? (
+                        <span className="font-semibold text-[#181512]">
+                          {activeAnalysis!.faceShape} face
+                        </span>
+                        <span aria-hidden="true" className="text-[#DDD6CA]">·</span>
+                        <span className="tabular-nums text-[#9A5B2A] font-semibold">
+                          {formatBlendedShapeLeansLabel(leans)}
+                        </span>
+                        <span aria-hidden="true" className="text-[#DDD6CA]">·</span>
+                        <span className="tabular-nums text-[#1F6F50] font-medium">
+                          {formatPercent(activeAnalysis!.confidence ?? 0)} match
+                        </span>
+                        {isSavedToProfile && (
                           <>
-                            <span className="inline-flex items-center gap-1 font-medium text-[#059669]">
+                            <span aria-hidden="true" className="text-[#DDD6CA]">·</span>
+                            <span className="inline-flex items-center gap-1 text-[#1F6F50] font-medium">
                               <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                              Photo scan
-                            </span>
-                            <span aria-hidden="true" className="text-[#D4D4D8]">·</span>
-                            <span className="font-semibold text-[#09090B]">
-                              {activeAnalysis.faceShape}
-                            </span>
-                            <span aria-hidden="true" className="text-[#D4D4D8]">·</span>
-                            <span className="font-mono tabular-nums text-[#059669]">
-                              {formatPercent(activeAnalysis.confidence ?? 0)} confidence
-                            </span>
-                          </>
-                        ) : (
-                          <>
-                            <span className="font-medium text-[#71717A]">Manual selection</span>
-                            <span aria-hidden="true" className="text-[#D4D4D8]">·</span>
-                            <span className="font-semibold text-[#09090B]">
-                              {activeAnalysis.faceShape} face
+                              Saved
                             </span>
                           </>
                         )}
                       </div>
+                      <div className="flex h-1.5 w-full overflow-hidden rounded-full bg-[#EAE5DC]" aria-hidden="true">
+                        <div
+                          className="h-full bg-[#9A5B2A] transition-all duration-300"
+                          style={{ width: `${leans[0].pct}%` }}
+                        />
+                        <div
+                          className="h-full bg-[#181512]/35 transition-all duration-300"
+                          style={{ width: `${leans[1].pct}%` }}
+                        />
+                      </div>
+                    </>
+                  );
+                })()}
 
-                      {savedScan && (
-                        <button
-                          type="button"
-                          onClick={handleNewScan}
-                          className="text-xs font-medium text-[#71717A] hover:text-[#09090B] underline underline-offset-4"
-                        >
-                          Clear scan
-                        </button>
-                      )}
-                    </div>
+                <h2 className="text-lg font-semibold text-[#181512]">
+                  Your face structure
+                </h2>
+                <p className="text-sm leading-relaxed text-[#5C554E]">
+                  {activeAnalysis!.proportionRuleSummary}
+                </p>
+                {activeCue && (
+                  <p className="rounded-lg border border-[#DDD6CA] bg-[#F5F2EC] px-2.5 py-1.5 text-[11px] text-[#5C554E]">
+                    <span className="font-semibold text-[#181512]">
+                      {HEADWEAR_CUE_META[activeCue].label} note:
+                    </span>{' '}
+                    {HEADWEAR_CUE_META[activeCue].ratioNote}
+                  </p>
+                )}
 
-                    <h2 className="mt-2 text-lg font-semibold text-[#09090B]">
-                      Proportion notes
-                    </h2>
-                    <p className="mt-1.5 text-sm leading-relaxed text-[#09090B]">
-                      {activeAnalysis.proportionRuleSummary}
-                    </p>
-                    <p className="mt-1.5 text-xs leading-relaxed text-[#71717A]">
-                      {activeAnalysis.hairlineGuidance}
-                    </p>
+                {/* Explicit Grooming Lane Switcher (Overrides Auto-Detection) */}
+                <div className="pt-2 flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-[#5C554E]">
+                    {explicitLaneOverride
+                      ? `Manual lane · ${formatLaneLabel(activeLane)}`
+                      : `Auto-detected · ${formatLaneLabel(activeLane)}`}
+                  </span>
+                  <div
+                    className="inline-flex rounded-xl border border-[#DDD6CA] bg-[#EAE5DC]/70 p-0.5"
+                    role="radiogroup"
+                    aria-label="Grooming lane"
+                  >
+                    {(['masculine', 'feminine', 'unisex'] as GroomingLane[]).map((lane) => (
+                      <button
+                        key={lane}
+                        type="button"
+                        role="radio"
+                        aria-checked={activeLane === lane}
+                        onClick={() => handleManualLaneSwitch(lane)}
+                        className={`min-h-[34px] rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                          activeLane === lane
+                            ? 'bg-[#181512] text-[#F5F2EC]'
+                            : 'text-[#5C554E] hover:text-[#181512]'
+                        }`}
+                      >
+                        {formatLaneLabel(lane)}
+                      </button>
+                    ))}
                   </div>
+                </div>
 
-                  {/* Compact Location Context Bar */}
-                  <LocationContextBar
-                    userLocation={userLocation}
-                    onChangeLocation={onChangeLocation}
-                    compact
-                  />
+                {/* 24h Ask Friends Vote + 9:16 Barber Receipt Actions */}
+                <div className="flex flex-wrap gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowAskFriend(true)}
+                    className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-[#DDD6CA] bg-[#F5F2EC] px-3 py-1.5 text-xs font-semibold text-[#181512] hover:border-[#9A5B2A] transition-colors whitespace-nowrap"
+                  >
+                    <Users className="h-3.5 w-3.5 text-[#9A5B2A]" aria-hidden="true" />
+                    <span>Ask Friends (24h vote)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = selectedRec ?? threeCardDeck[0];
+                      if (!target) return;
+                      const closest = rankSalonsForStyle(
+                        laneLocations,
+                        target.styleTag,
+                        userLocation,
+                        1
+                      )[0];
+                      const opt: BonusStyleOption = {
+                        id: target.id,
+                        name: target.name,
+                        mapFilterTag: target.styleTag,
+                        shopCategory: target.shopCategory,
+                        isTarget: true,
+                        whyItFits: target.reason,
+                        estimatedPriceNgn: closest?.startingPriceNgn ?? undefined,
+                        durationLabel: target.durationLabel,
+                        faceShapeSource: explicitLaneOverride ? 'manual' : 'gemini',
+                        fitAndCare: {
+                          matchScore: activeAnalysis!.confidence ?? 84,
+                          verdict: 'Great Match',
+                          whyAndSuggestions:
+                            selectedSpecCard?.guardOrParting ?? target.reason,
+                          recommendedProducts: [],
+                          hairCareRoutine: {
+                            daily: 'Lightweight moisture seal for harmattan balance',
+                            nighttime: 'Satin sleep wrap or silk durag to protect lines',
+                            washAndRefresh: 'Bi-weekly gentle cleanse and hairline refresh',
+                            expectedLifespan:
+                              selectedSpecCard?.growOutTimeline[1]?.phase ?? '2–4 weeks',
+                          },
+                        },
+                      };
+                      setActiveReceipt(
+                        buildBarberReceiptData({
+                          option: opt,
+                          commitmentTier: assignCommitmentTier(0, true),
+                          faceShape: activeAnalysis!.faceShape,
+                          gender: activeGenderForLane,
+                          closestSalon: closest,
+                        })
+                      );
+                    }}
+                    className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-[#DDD6CA] bg-white px-3 py-1.5 text-xs font-semibold text-[#181512] hover:border-[#181512] transition-colors whitespace-nowrap"
+                  >
+                    <ReceiptText className="h-3.5 w-3.5 text-[#5C554E]" aria-hidden="true" />
+                    <span>9:16 Receipt</span>
+                  </button>
+                </div>
 
-                  {/* 3 Tailored Local Style Matches — Single-Source Studio Pricing + WhatsApp Quote */}
-                  <div>
-                    <div className="flex items-center justify-between mb-2">
-                      <h3 className="text-sm font-semibold text-[#09090B]">
-                        Matched {activeCity} styles
-                      </h3>
-                      <span className="text-xs text-[#71717A]">All-in ₦ estimates</span>
-                    </div>
+                <div className="pt-1.5">
+                  <GlowUpTimingPill city={activeCity} gender={activeGenderForLane} compact />
+                </div>
+              </div>
 
-                    <div className="divide-y divide-[#F4F4F5]">
-                      {activeAnalysis.recommendations.map((rec, idx) => {
-                        const closest = rankSalonsForStyle(
-                          locations,
-                          rec.styleTag,
-                          userLocation,
-                          1
-                        )[0];
-                        const authoritativeBaseNgn = closest ? closest.startingPriceNgn : null;
-                        const allIn =
-                          authoritativeBaseNgn !== null
-                            ? computeAllInEstimate(authoritativeBaseNgn, closest.matchedServiceName)
-                            : null;
-                        const quoteUrl =
-                          closest && allIn
-                            ? buildWhatsAppBookingQuoteUrl({
-                                studioName: closest.shop.name,
-                                city: closest.shop.city ?? activeCity,
-                                district: closest.shop.district,
-                                serviceName: closest.matchedServiceName,
-                                basePriceNgn: closest.startingPriceNgn,
-                                allInPriceNgn: allIn.totalAllInNgn,
-                                depositNgn: allIn.deposit30PctNgn,
-                                includesLabel: allIn.includesLabel,
-                                waitLabel: closest.shop.waitLabel,
-                              })
-                            : null;
+              {/* 3 Tailored Visual Recommendations */}
+              <div className="space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-sm font-semibold text-[#181512]">
+                    Recommended for your face
+                  </h3>
+                  <span className="text-xs text-[#5C554E]">Tap to inspect spec</span>
+                </div>
 
-                        return (
-                          <article key={rec.id} className="py-4 first:pt-2 last:pb-1 space-y-2.5">
-                            <div className="flex items-start justify-between gap-4">
-                              <div className="min-w-0">
-                                <p className="text-xs text-[#71717A] tabular-nums">
-                                  <span className="font-mono font-medium text-[#09090B]">
-                                    {formatStepIndex(idx)}
-                                  </span>
-                                  <span aria-hidden="true" className="mx-1.5 text-[#D4D4D8]">·</span>
-                                  <span>{rec.matchScoreNote}</span>
-                                </p>
-                                <h4 className="mt-1 text-base font-semibold text-[#09090B] leading-snug">
-                                  {rec.name}
-                                </h4>
-                                <p className="mt-1 text-xs leading-relaxed text-[#71717A]">
-                                  {rec.reason}
-                                </p>
-                              </div>
+                <div className="divide-y divide-[#EAE5DC]">
+                  {threeCardDeck.map((rec) => {
+                    const isSelected = selectedRec?.id === rec.id;
+                    const thumb = resolveStylePreviewImage(
+                      rec.styleTag || rec.name,
+                      activeGenderForLane
+                    );
+                    const closest = rankSalonsForStyle(
+                      laneLocations,
+                      rec.styleTag,
+                      userLocation,
+                      1
+                    )[0];
+                    const authoritativeBaseNgn = closest ? closest.startingPriceNgn : null;
+                    const allIn =
+                      authoritativeBaseNgn !== null
+                        ? computeAllInEstimate(authoritativeBaseNgn, closest.matchedServiceName)
+                        : null;
+                    const quoteUrl =
+                      closest && allIn
+                        ? buildWhatsAppBookingQuoteUrl({
+                            studioName: closest.shop.name,
+                            city: closest.shop.city ?? activeCity,
+                            district: closest.shop.district,
+                            serviceName: closest.matchedServiceName,
+                            basePriceNgn: closest.startingPriceNgn,
+                            allInPriceNgn: allIn.totalAllInNgn,
+                            depositNgn: allIn.deposit30PctNgn,
+                            includesLabel: allIn.includesLabel,
+                            waitLabel: closest.shop.waitLabel,
+                          })
+                        : null;
 
+                    const matchedCareKit = matchCareKitForStyle(
+                      rec.name,
+                      rec.shopCategory,
+                      laneProducts
+                    );
+
+                    return (
+                      <article
+                        key={rec.id}
+                        className={`py-4 first:pt-1 last:pb-1 transition-colors rounded-xl ${
+                          isSelected ? 'bg-[#F5F2EC] px-3 -mx-3' : ''
+                        }`}
+                      >
+                        <div className="flex items-start gap-3">
+                          <button
+                            type="button"
+                            onClick={() => handleSelectRecommendation(rec)}
+                            aria-label={`Preview ${rec.name} on your photo`}
+                            className={`relative h-20 w-16 shrink-0 overflow-hidden rounded-xl border transition-colors ${
+                              isSelected ? 'border-[#181512] ring-1 ring-[#181512]' : 'border-[#DDD6CA]'
+                            }`}
+                          >
+                            <img
+                              src={thumb}
+                              alt={rec.name}
+                              referrerPolicy="no-referrer"
+                              className="h-full w-full object-cover object-top"
+                            />
+                          </button>
+
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex items-start justify-between gap-2">
+                              <button
+                                type="button"
+                                onClick={() => handleSelectRecommendation(rec)}
+                                className="text-left text-sm font-semibold text-[#181512] hover:underline leading-snug"
+                              >
+                                {rec.name}
+                              </button>
                               <div className="text-right shrink-0">
-                                <div className="text-sm font-semibold text-[#09090B] tabular-nums whitespace-nowrap">
+                                <p className="text-sm font-semibold text-[#181512] tabular-nums whitespace-nowrap">
                                   {authoritativeBaseNgn !== null
                                     ? formatNaira(authoritativeBaseNgn)
                                     : rec.priceLabel}
-                                </div>
-                                <div className="mt-0.5 text-xs text-[#71717A] tabular-nums whitespace-nowrap">
+                                </p>
+                                <p className="text-[11px] text-[#5C554E] tabular-nums whitespace-nowrap">
                                   {formatDurationLabel(rec.durationLabel)}
-                                </div>
+                                </p>
                               </div>
                             </div>
 
-                            {closest && allIn ? (
-                              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#F4F4F5] bg-[#FAFAFA] px-3 py-2 text-[11px]">
-                                <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 min-w-0">
-                                  <span className="font-semibold text-[#09090B]">
-                                    {closest.shop.name}
-                                  </span>
-                                  <span className="text-[#D4D4D8]">·</span>
-                                  <span className="tabular-nums text-[#71717A] whitespace-nowrap">
-                                    {closest.distanceKm.toFixed(1)} km ({closest.travelMin} min)
-                                  </span>
-                                  {closest.isSpecialtyMatch && (
-                                    <>
-                                      <span className="text-[#D4D4D8]">·</span>
-                                      <span className="font-medium text-[#059669] whitespace-nowrap">
-                                        Specialty
-                                      </span>
-                                    </>
-                                  )}
-                                </div>
-                                <span className="font-medium text-[#52525B] tabular-nums shrink-0 whitespace-nowrap">
-                                  Est. all-in {formatNaira(allIn.totalAllInNgn)}
-                                </span>
-                              </div>
-                            ) : (
-                              <p className="rounded-xl border border-[#F4F4F5] bg-[#FAFAFA] px-3 py-2 text-[11px] text-[#71717A]">
-                                No verified studio within 25 km of {activeCity} yet — try{' '}
-                                <button
-                                  type="button"
-                                  onClick={() => onChangeSubMode('reverse-match')}
-                                  className="underline font-medium text-[#09090B]"
-                                >
-                                  Screenshot-to-Book
-                                </button>{' '}
-                                for an estimate.
+                            <p className="text-xs leading-relaxed text-[#5C554E]">
+                              {rec.reason}
+                            </p>
+
+                            {closest && allIn && (
+                              <p className="text-[11px] text-[#5C554E] tabular-nums">
+                                {closest.shop.name} · {closest.distanceKm.toFixed(1)} km · All-in{' '}
+                                {formatNaira(allIn.totalAllInNgn)}
                               </p>
                             )}
+                          </div>
+                        </div>
 
-                            <div className="flex flex-wrap items-center gap-2">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  closest
-                                    ? onBookStyleHere(
-                                        closest.shop.id,
-                                        closest.matchedServiceId,
-                                        closest.matchedServiceName
-                                      )
-                                    : onFindStylists(rec.styleTag)
-                                }
-                                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-[#09090B] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#27272A] transition-colors whitespace-nowrap"
-                              >
-                                <MapPin className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                                <span>
-                                  {closest ? 'Book This Style Here' : 'Browse Nearby Map'}
-                                </span>
-                              </button>
-                              {quoteUrl && (
-                                <a
-                                  href={quoteUrl}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-[#E4E4E7] bg-white px-3 py-2 text-xs font-medium text-[#09090B] hover:border-[#09090B] transition-colors whitespace-nowrap"
-                                >
-                                  <MessageCircle
-                                    className="h-3.5 w-3.5 shrink-0 text-[#059669]"
-                                    aria-hidden="true"
-                                  />
-                                  <span>WhatsApp Quote</span>
-                                </a>
-                              )}
-                              <button
-                                type="button"
-                                onClick={() => onShopStyleNeeds(rec.shopCategory, rec.styleTag)}
-                                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl px-2.5 py-2 text-xs font-medium text-[#52525B] hover:text-[#09090B] hover:bg-[#F4F4F5] transition-colors whitespace-nowrap"
-                              >
-                                <ShoppingBag className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                                <span>Care &amp; Kit</span>
-                              </button>
+                        <div className="mt-3 flex flex-wrap items-center gap-2 sm:pl-[76px]">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              closest
+                                ? onBookStyleHere(
+                                    closest.shop.id,
+                                    closest.matchedServiceId,
+                                    closest.matchedServiceName
+                                  )
+                                : onFindStylists(rec.styleTag)
+                            }
+                            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-[#181512] px-3.5 py-1.5 text-xs font-medium text-white hover:bg-[#27272A] transition-colors whitespace-nowrap"
+                          >
+                            <MapPin className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            <span>{closest ? 'Book here' : 'Find studio'}</span>
+                          </button>
+                          {quoteUrl && (
+                            <a
+                              href={quoteUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-[#DDD6CA] bg-white px-3 py-1.5 text-xs font-medium text-[#181512] hover:border-[#181512] transition-colors whitespace-nowrap"
+                            >
+                              <MessageCircle
+                                className="h-3.5 w-3.5 shrink-0 text-[#1F6F50]"
+                                aria-hidden="true"
+                              />
+                              <span>WhatsApp</span>
+                            </a>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => onShopStyleNeeds(rec.shopCategory, rec.styleTag)}
+                            className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-medium text-[#5C554E] hover:text-[#181512] hover:bg-[#EAE5DC] transition-colors whitespace-nowrap"
+                          >
+                            <ShoppingBag className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            <span>Care</span>
+                          </button>
+                        </div>
+
+                        {matchedCareKit && onAddToCart && (
+                          <div className="mt-2.5 sm:ml-[76px] flex items-center justify-between gap-2 rounded-xl border border-[#DDD6CA] bg-white px-3 py-2">
+                            <div className="min-w-0">
+                              <p className="text-[11px] font-semibold text-[#181512] truncate">
+                                {matchedCareKit.name}
+                              </p>
+                              <p className="text-[11px] text-[#5C554E] tabular-nums truncate">
+                                {formatNaira(matchedCareKit.priceNgn)} · Essential kit
+                                {creatorRef ? ` · Ref ${creatorRef}` : ''}
+                              </p>
                             </div>
-                          </article>
-                        );
-                      })}
-                    </div>
-                  </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onAddToCart(matchedCareKit);
+                                onNotify(`Added ${matchedCareKit.name} to bag`, 'emerald');
+                              }}
+                              className="inline-flex min-h-[34px] shrink-0 items-center gap-1 rounded-lg border border-[#181512] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#181512] hover:bg-[#181512] hover:text-white transition-colors whitespace-nowrap"
+                            >
+                              <ShoppingBag className="h-3 w-3" aria-hidden="true" />
+                              <span>Add to Bag</span>
+                            </button>
+                          </div>
+                        )}
+                      </article>
+                    );
+                  })}
                 </div>
-              )}
+              </div>
             </div>
           </div>
 
-          {/* Visually Separated Sponsored Partner Placement */}
           {sponsoredAd && (
             <aside
               aria-label="Sponsored partner recommendation"
-              className="rounded-2xl border border-dashed border-[#D4D4D8] bg-[#F4F4F5]/60 px-5 py-4"
+              className="rounded-2xl border border-dashed border-[#DDD6CA] bg-[#EAE5DC]/60 px-5 py-4"
             >
               <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                 <div className="space-y-1 min-w-0">
-                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-medium text-[#52525B]">
-                    <span className="font-semibold text-[#09090B]">Sponsored</span>
-                    <span aria-hidden="true" className="text-[#A1A1AA]">·</span>
-                    <span>{sponsoredAd.brandName}</span>
-                    <span aria-hidden="true" className="text-[#A1A1AA]">·</span>
-                    <span className="text-[#71717A]">Partner offer</span>
-                  </div>
-                  <h3 className="text-sm font-semibold text-[#09090B]">
-                    {sponsoredAd.title}
-                  </h3>
-                  <p className="text-xs text-[#71717A] leading-relaxed">{sponsoredAd.subtitle}</p>
+                  <p className="text-[11px] text-[#5C554E]">
+                    <span className="font-semibold text-[#181512]">Sponsored</span> ·{' '}
+                    {sponsoredAd.brandName}
+                  </p>
+                  <h3 className="text-sm font-semibold text-[#181512]">{sponsoredAd.title}</h3>
+                  <p className="text-xs text-[#5C554E] leading-relaxed">{sponsoredAd.subtitle}</p>
                 </div>
-
                 <button
                   type="button"
                   onClick={() => onSponsoredClick(sponsoredAd.id, sponsoredAd.linkedCategory)}
-                  className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl border border-[#D4D4D8] bg-white px-4 py-2 text-xs font-medium text-[#09090B] hover:border-[#09090B] transition-colors whitespace-nowrap shrink-0"
+                  className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-xl border border-[#DDD6CA] bg-white px-4 py-2 text-xs font-medium text-[#181512] hover:border-[#181512] transition-colors whitespace-nowrap shrink-0"
                 >
                   <span>{sponsoredAd.ctaLabel}</span>
                   <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1164,6 +1730,62 @@ export const StyleScanView: React.FC<StyleScanViewProps> = ({
           )}
         </>
       )}
+
+      {activeAnalysis && threeCardDeck.length > 0 && (
+        <AskFriendModal
+          isOpen={showAskFriend}
+          onClose={() => setShowAskFriend(false)}
+          faceShape={activeAnalysis.faceShape}
+          secondaryShape={
+            computeBlendedShapeLeans(activeAnalysis.faceShape, activeAnalysis.confidence ?? 78)[1]
+              ?.shape ?? null
+          }
+          groomingLane={activeLane}
+          city={activeCity}
+          source={explicitLaneOverride ? 'manual' : 'gemini'}
+          onBookStyle={(styleTag) => onFindStylists(styleTag)}
+          onNotify={onNotify}
+          options={threeCardDeck.slice(0, 3).map((rec, idx) => {
+            const closest = rankSalonsForStyle(laneLocations, rec.styleTag, userLocation, 1)[0];
+            return {
+              id: rec.id,
+              name: rec.name,
+              mapFilterTag: rec.styleTag,
+              shopCategory: rec.shopCategory,
+              isTarget: idx === 0,
+              whyItFits: rec.reason,
+              estimatedPriceNgn: closest?.startingPriceNgn ?? undefined,
+              durationLabel: rec.durationLabel,
+              faceShapeSource: explicitLaneOverride ? 'manual' : 'gemini',
+              fitAndCare: {
+                matchScore: activeAnalysis.confidence ?? 82,
+                verdict: idx === 0 ? 'Great Match' : 'Good with Tweaks',
+                whyAndSuggestions: rec.reason,
+                recommendedProducts: [],
+                hairCareRoutine: {
+                  daily: 'Lightweight moisture seal',
+                  nighttime: 'Satin sleep wrap',
+                  washAndRefresh: 'Bi-weekly gentle cleanse',
+                  expectedLifespan: '2–4 weeks',
+                },
+              },
+            };
+          })}
+        />
+      )}
+
+      <BarberReceiptModal
+        receipt={activeReceipt}
+        careKitProduct={
+          selectedRec
+            ? matchCareKitForStyle(selectedRec.name, selectedRec.shopCategory, laneProducts)
+            : null
+        }
+        creatorRef={creatorRef}
+        onAddToCart={onAddToCart}
+        onClose={() => setActiveReceipt(null)}
+        onNotify={onNotify}
+      />
     </section>
   );
 };

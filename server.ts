@@ -5,6 +5,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
+import { z } from 'zod';
 import {
   ALL_PILOT_LOCATIONS,
   CHECKOUT_ADDONS,
@@ -17,6 +18,10 @@ import {
   syncReviewToSupabase,
 } from './src/utils/supabaseAdapter.ts';
 import { computeStudioRatingStats } from './src/utils/calendarAndReviews.ts';
+import {
+  evaluateReviewEligibility,
+  formatGeoPointWkt,
+} from './src/utils/mapDiscovery.ts';
 import {
   ChairTimeRangeLedger,
   IdempotencyStore,
@@ -68,16 +73,49 @@ import {
   isValidSalonIdParam,
 } from './src/utils/catalogImport.ts';
 import {
+  CREDIT_PACKS,
+  SALON_SAAS_TIERS,
+  calculateBookingAttributionSplit,
+  calculateCreatorProductSplit,
+  formatDiasporaReference,
+  reconcileGiftPaymentState,
+  sanitizeCreatorRef,
+  type BookingAttributionSource,
+  type GiftBookingRecord,
+} from './src/utils/monetizationAndTiming.ts';
+import {
+  StylePollStore,
+  type PollFaceShape,
+  type PollGroomingLane,
+  type PollOptionSlot,
+} from './src/utils/stylePolls.ts';
+import {
+  filterAndBackfillStylesForLane,
+  laneToGender,
+  laneToHairContext,
+  normalizeLaneValue,
+  resolveEffectiveGroomingLane,
+  type GroomingLane,
+  type SubjectPresentation,
+} from './src/utils/groomingLane.ts';
+import {
   REVERSE_STYLE_JSON_SCHEMA,
   REVERSE_STYLE_MODEL_OUTPUT_SCHEMA,
   REVERSE_STYLE_REQUEST_SCHEMA,
   REVERSE_STYLE_SYSTEM_PROMPT,
   buildReverseStyleBreakdown,
 } from './src/utils/reverseStyleMatch.ts';
+import {
+  buildRetakePrompt,
+  mergeFaceShapeIntoPreferences,
+  normalizeConfidenceRatio,
+  shouldAutoRegisterFaceShape,
+} from './src/utils/faceShapeStore.ts';
 import type {
   CatalogServiceItem,
   CustomerPreferencesRecord,
   CustomerProfileRecord,
+  FaceShape,
   PaymentMode,
   SalonPartnerDraft,
   StudioReview,
@@ -166,6 +204,11 @@ const catalogIdempotency = new IdempotencyStore<Record<string, unknown>>(15 * 60
 const catalogImportIdempotency = new IdempotencyStore<Record<string, unknown>>(60 * 60 * 1000);
 const catalogImportLimiter = new SlidingWindowLimiter(10, 60 * 60 * 1000); // 10 smart imports / hour per caller
 const authIdempotency = new IdempotencyStore<Record<string, unknown>>(15 * 60 * 1000);
+const reviewIdempotency = new IdempotencyStore<Record<string, unknown>>(15 * 60 * 1000);
+const serverReviewMeta = new Map<
+  string,
+  { shopId: string; ownerSessionId: string; bookingId?: string; giftId?: string }
+>();
 const authLimiter = new SlidingWindowLimiter(12, 60 * 1000); // 12 OTP/auth requests / min per caller
 const slotLedger = new OptimisticSlotLedger();
 const chairRangeLedger = new ChairTimeRangeLedger();
@@ -181,6 +224,23 @@ const guestMerges = new Map<string, GuestMergeRecord>();
 const accountsByUserId = new Map<string, ExistingAccountRecord>();
 const accountIdByContact = new Map<string, string>();
 const sessionUserIdMap = new Map<string, string>();
+
+// Gift / Diaspora pre-paid bookings & AI Lookbook credit metering stores
+const giftBookings = new Map<string, GiftBookingRecord>();
+const giftByPaymentRef = new Map<string, string>();
+const giftByClaimToken = new Map<string, string>();
+const giftClaimIdempotency = new IdempotencyStore<Record<string, unknown>>(15 * 60 * 1000);
+const aiCreditWallets = new Map<string, { balance: number; lifetimeGranted: number; lifetimeSpent: number }>();
+
+function getOrCreateCreditWallet(sessionId: string) {
+  const key = sessionId || 'anon';
+  let wallet = aiCreditWallets.get(key);
+  if (!wallet) {
+    wallet = { balance: 2, lifetimeGranted: 2, lifetimeSpent: 0 };
+    aiCreditWallets.set(key, wallet);
+  }
+  return wallet;
+}
 
 interface OtpChallengeRecord {
   challengeId: string;
@@ -206,6 +266,11 @@ function hashOtpCode(code: string, challengeId: string): string {
 function hashPayload(value: unknown): string {
   return crypto.createHash('sha256').update(JSON.stringify(value ?? {})).digest('hex');
 }
+
+const POLL_VOTER_PEPPER =
+  process.env.POLL_VOTER_PEPPER ||
+  crypto.createHmac('sha256', SESSION_SECRET).update('groomos-style-poll-pepper-v1').digest('hex');
+const stylePollStore = new StylePollStore(POLL_VOTER_PEPPER);
 
 function mapStateToLabel(
   state: ServerBookingState
@@ -398,15 +463,39 @@ const FACE_ANALYSIS_SCHEMA = {
       description:
         'True only if a clear human face is visible for hairline and jawline proportion analysis.',
     },
+    framingOk: {
+      type: 'boolean',
+      description:
+        'True only if the face is centered, uncropped, reasonably lit, and free from heavy tilt or blur.',
+    },
+    lightingHint: {
+      type: 'string',
+      description:
+        'Short lighting/framing feedback (e.g. "Even daylight — clear framing" or "Move to brighter light and center face").',
+    },
     errorReason: {
       type: 'string',
       description:
-        'If faceDetected is false, brief user-friendly explanation (e.g., blurry, dark, or no face visible). Empty string if faceDetected is true.',
+        'If faceDetected is false or framingOk is false, brief user-friendly retake instruction. Empty string when clear.',
     },
     faceShape: {
       type: 'string',
       enum: ['Oval', 'Round', 'Square', 'Diamond', 'Heart', 'Oblong'],
       description: 'Primary detected face shape classification.',
+    },
+    subjectPresentation: {
+      type: 'string',
+      enum: ['masculine', 'feminine', 'ambiguous'],
+      description:
+        'Visual grooming presentation observed directly from the portrait (ignoring any default hint). Use "masculine" for bearded or traditionally masculine barbering portraits, "feminine" for traditionally feminine styling portraits, or "ambiguous" if unclear.',
+    },
+    presentationConfidence: {
+      type: 'number',
+      description: 'Confidence score (0-100) for subjectPresentation.',
+    },
+    facialHairDetected: {
+      type: 'boolean',
+      description: 'True if visible beard, goatee, mustache, or heavy stubble is present.',
     },
     confidence: {
       type: 'number',
@@ -415,7 +504,7 @@ const FACE_ANALYSIS_SCHEMA = {
     proportionSummary: {
       type: 'string',
       description:
-        'Concise 1-2 sentence Hair Theory / 2.25-inch jawline & hairline proportion analysis.',
+        'Concise 1-2 sentence description of the detected face shape and facial structure (forehead width, cheekbone height, jawline angle, and balance).',
     },
     recommendedStyles: {
       type: 'array',
@@ -434,7 +523,7 @@ const FACE_ANALYSIS_SCHEMA = {
           },
           estimatedPriceNGN: {
             type: 'number',
-            description: 'Realistic Abuja salon/barbershop price in Nigerian Naira (integer).',
+            description: 'Realistic Nigerian salon/barbershop price in Nigerian Naira (integer).',
           },
           durationLabel: {
             type: 'string',
@@ -450,7 +539,7 @@ const FACE_ANALYSIS_SCHEMA = {
               'High Skin Fade + Full Beard Sculpt',
               'Neat Dreadlock Retwist',
             ],
-            description: 'Exact verified Abuja salon service tag used to filter the Nearby Map.',
+            description: 'Exact verified studio service tag used to match nearby studios.',
           },
           shopCategory: {
             type: 'string',
@@ -476,8 +565,13 @@ const FACE_ANALYSIS_SCHEMA = {
   },
   required: [
     'faceDetected',
+    'framingOk',
+    'lightingHint',
     'errorReason',
     'faceShape',
+    'subjectPresentation',
+    'presentationConfidence',
+    'facialHairDetected',
     'confidence',
     'proportionSummary',
     'recommendedStyles',
@@ -501,6 +595,12 @@ function sanitizePromptLabel(raw: unknown): string {
   return raw.replace(/[\r\n\t]/g, ' ').trim().slice(0, 80);
 }
 
+function stripCodeFences(raw: string): string {
+  const trimmed = raw.trim();
+  const fenced = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  return fenced ? fenced[1].trim() : trimmed;
+}
+
 async function analyzeWithRetry(
   ai: GoogleGenAI,
   params: {
@@ -508,62 +608,57 @@ async function analyzeWithRetry(
     mimeType: string;
     gender: string;
     hairGoal: string;
+    explicitLaneOverride?: GroomingLane | null;
   }
 ) {
-  const systemInstruction =
-    'You are a master Nigerian barber and celebrity hairstylist in Abuja. Analyze the uploaded face shape, jawline angle, forehead proportion, and hairline using the 2.25-inch Hair Theory rule. Recommend authentic, flattering styles suitable for African hair textures (4A-4C coils, protective braiding, HD lace wig installs, or precision barber fades and beard sculpting). If the image has no clear human face or is too blurry/dark to judge proportions, set faceDetected to false and give a concise errorReason. When faceDetected is true, always return exactly 3 tailored recommendedStyles matching the user gender and hairGoal, with realistic Abuja Naira pricing and matching mapFilterTag and shopCategory values.';
+  const laneInstruction = params.explicitLaneOverride
+    ? `The user explicitly selected the "${params.explicitLaneOverride}" grooming lane — tailor all 3 recommendations strictly to that lane.`
+    : 'CRITICAL: Detect subjectPresentation ("masculine" | "feminine" | "ambiguous"), presentationConfidence (0-100), and facialHairDetected (true/false) directly from the portrait FIRST. Never recommend women’s wigs/braids/bobs to a man or bearded person, and never recommend men’s fades/beards to a woman — always match the detected subjectPresentation!';
 
-  const userPrompt = `Analyze this selfie for a ${params.gender === 'women' ? 'woman' : 'man'} whose styling goal is "${params.hairGoal}". Return structured JSON matching the schema with exactly 3 tailored Nigerian grooming/hairstyle recommendations.`;
+  const systemInstruction = `You are a master Nigerian barber and celebrity hairstylist. Analyze the uploaded face shape, jawline angle, forehead proportion, and hairline using the 2.25-inch Hair Theory rule. ${laneInstruction} Check lighting and framing honestly: if there is no clear face, set faceDetected=false and framingOk=false; if dim, tilted, blurry, or cropped, set framingOk=false and provide a concise lightingHint and errorReason (e.g., "Move to brighter light and center your face"). Lower confidence honestly when uncertain. Recommend 3 authentic Nigerian styles suitable for African hair textures (4A-4C coils, protective braiding, HD lace wig installs, or precision barber fades and beard sculpting) matching the subject presentation and face shape, with realistic Naira pricing, mapFilterTag, and shopCategory.`;
 
-  let lastError: unknown;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const interaction = await ai.interactions.create({
-        model: 'gemini-3.5-flash-lite',
-        system_instruction: systemInstruction,
-        input: [
-          {
-            type: 'image',
-            mime_type: params.mimeType,
-            data: params.base64Data,
-          },
-          {
-            type: 'text',
-            text: userPrompt,
-          },
-        ],
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: FACE_ANALYSIS_SCHEMA,
+  const userPrompt = `Analyze this portrait independently (profile hint: "${params.gender}", goal: "${params.hairGoal}"). Detect subjectPresentation, presentationConfidence, facialHairDetected, faceShape, framingOk, lightingHint, confidence (0-100), and return strictly JSON with exactly 3 matching Nigerian grooming/hairstyle recommendations.`;
+
+  const interaction = await ai.interactions.create(
+    {
+      model: 'gemini-3.5-flash-lite',
+      system_instruction: systemInstruction,
+      input: [
+        {
+          type: 'image',
+          mime_type: params.mimeType,
+          data: params.base64Data,
         },
-        store: false,
-      });
-
-      const rawText = interaction.output_text?.trim();
-      if (!rawText) {
-        throw new Error('Empty response from vision service.');
-      }
-      return JSON.parse(rawText);
-    } catch (err) {
-      lastError = err;
-      const errMsg = err instanceof Error ? err.message : String(err);
-      const isNonRetryable =
-        errMsg.includes('429') ||
-        errMsg.includes('RESOURCE_EXHAUSTED') ||
-        errMsg.includes('403') ||
-        errMsg.includes('PERMISSION_DENIED') ||
-        errMsg.includes('400') ||
-        errMsg.includes('INVALID_ARGUMENT') ||
-        errMsg.includes('API_KEY_INVALID');
-
-      if (isNonRetryable || attempt === 1) {
-        break;
-      }
-      await new Promise((r) => setTimeout(r, 350));
+        {
+          type: 'text',
+          text: userPrompt,
+        },
+      ],
+      generation_config: { thinking_level: 'minimal' },
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: FACE_ANALYSIS_SCHEMA,
+      },
+      store: false,
+    },
+    {
+      // Fast-fail on quota/timeout so mobile UX never stalls or hangs
+      maxRetries: 0,
+      timeout: 20_000,
     }
+  );
+
+  const rawText = interaction.output_text?.trim();
+  if (!rawText) {
+    throw new Error('EMPTY_AI_RESPONSE');
   }
-  throw lastError;
+  const cleaned = stripCodeFences(rawText);
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    throw new Error('MALFORMED_AI_JSON');
+  }
 }
 
 const STYLE_FIT_AND_CARE_SCHEMA = {
@@ -1146,8 +1241,11 @@ async function startServer() {
       otpVerified: true,
     };
 
+    const resolvedLane =
+      data.groomingLane ?? normalizeLaneValue(data.hairContext) ?? 'unisex';
     const preferences: CustomerPreferencesRecord = {
       hairContext: data.hairContext,
+      groomingLane: resolvedLane,
       hairTexture: data.hairTexture,
       budgetTier: data.budgetTier,
       touchupIntervalDays: data.touchupIntervalDays,
@@ -1243,6 +1341,7 @@ async function startServer() {
       addressLandmark: data.addressLandmark,
       lat: data.lat,
       lng: data.lng,
+      geoPointWkt: formatGeoPointWkt(data.lat, data.lng),
       openingHours: data.openingHours,
       cancellationPolicy: data.cancellationPolicy,
       payoutBankName: data.payoutBankName,
@@ -1344,7 +1443,7 @@ async function startServer() {
 
   // Draft-first Smart AI Services Catalog Import (text or EXIF-stripped menu photo)
   app.post(
-    '/api/salons/:salonId/catalog-import',
+    ['/api/salons/:salonId/catalog-import', '/api/salons/:salonId/services/import'],
     requireSession,
     async (req: AuthedRequest, res: Response) => {
       res.setHeader('Cache-Control', 'no-store');
@@ -1809,8 +1908,59 @@ async function startServer() {
     res.json({ partners: publicPartners });
   });
 
-  // Verified studio reviews (read)
-  app.get('/api/studios/:id/reviews', (req: Request, res: Response) => {
+  const getCallerReviewEligibility = (sessionId: string | undefined, shopId: string) => {
+    if (!sessionId) {
+      return evaluateReviewEligibility({
+        isAuthenticated: false,
+        completedBookingIds: [],
+        claimedGiftIds: [],
+        reviewedBookingIds: [],
+        reviewedGiftIds: [],
+      });
+    }
+
+    const completedBookingIds = Array.from(serverBookings.values())
+      .filter(
+        (b) =>
+          b.ownerSessionId === sessionId &&
+          b.shopId === shopId &&
+          b.state === 'completed'
+      )
+      .map((b) => b.id);
+
+    const claimedGiftIds = Array.from(giftBookings.values())
+      .filter((gift) => {
+        if (gift.shopId !== shopId || gift.status !== 'slot_claimed' || !gift.claimedBookingId) {
+          return false;
+        }
+        const linkedBooking = serverBookings.get(gift.claimedBookingId);
+        return Boolean(linkedBooking && linkedBooking.ownerSessionId === sessionId);
+      })
+      .map((gift) => gift.id);
+
+    const sessionMetaAtShop = Array.from(serverReviewMeta.values()).filter(
+      (m) => m.shopId === shopId && m.ownerSessionId === sessionId
+    );
+
+    const reviewedBookingIds = sessionMetaAtShop
+      .map((m) => m.bookingId)
+      .filter((v): v is string => Boolean(v));
+    const reviewedGiftIds = sessionMetaAtShop
+      .map((m) => m.giftId)
+      .filter((v): v is string => Boolean(v));
+
+    return evaluateReviewEligibility({
+      isAuthenticated: true,
+      completedBookingIds,
+      claimedGiftIds,
+      reviewedBookingIds,
+      reviewedGiftIds,
+      sessionAlreadyReviewedStudio: sessionMetaAtShop.length > 0,
+    });
+  };
+
+  // Verified studio reviews (read + optional caller eligibility)
+  app.get('/api/studios/:id/reviews', optionalSession, (req: AuthedRequest, res: Response) => {
     const shopId = req.params.id;
     const baseShop = shopById.get(shopId);
     const partnerShop = !baseShop ? salonPartners.get(shopId) : undefined;
@@ -1826,10 +1976,11 @@ async function startServer() {
       baseShop?.rating ?? 4.8,
       baseShop?.reviewCount ?? 0
     );
-    res.json({ reviews: list, summary });
+    const eligibility = getCallerReviewEligibility(req.sessionId, shopId);
+    res.json({ reviews: list, summary, eligibility });
   });
 
-  // Verified studio reviews (write)
+  // Verified studio reviews (write — strictly gated to completed bookings or claimed gift slots)
   app.post('/api/studios/:id/reviews', requireSession, (req: AuthedRequest, res: Response) => {
     const callerKey = getClientKey(req);
     if (
@@ -1843,9 +1994,30 @@ async function startServer() {
       return;
     }
 
+    const idem = checkIdempotency(reviewIdempotency, req.sessionId, req, res);
+    if (idem.handled) return;
+
     const shopId = req.params.id;
     if (!shopById.has(shopId) && !salonPartners.has(shopId)) {
       res.status(404).json({ error: 'Studio not found.' });
+      return;
+    }
+
+    const eligibility = getCallerReviewEligibility(req.sessionId, shopId);
+    if (!eligibility.canReview) {
+      if (eligibility.alreadyReviewed) {
+        res.status(409).json({
+          code: 'DUPLICATE_REVIEW',
+          error: 'You have already submitted a verified review for this visit.',
+          eligibility,
+        });
+        return;
+      }
+      res.status(403).json({
+        code: 'VERIFIED_VISIT_REQUIRED',
+        error: 'Only guests with a completed booking or claimed gift slot at this studio can post a review.',
+        eligibility,
+      });
       return;
     }
 
@@ -1858,7 +2030,8 @@ async function startServer() {
       afterNote?: unknown;
     };
 
-    const rating = Math.round(Number(body?.rating));
+    const rawRating = Number(body?.rating);
+    const rating = Number.isFinite(rawRating) ? Math.round(rawRating) : NaN;
     const authorName =
       typeof body?.authorName === 'string'
         ? body.authorName.replace(/[\r\n\t]/g, ' ').trim().slice(0, 60)
@@ -1880,18 +2053,13 @@ async function startServer() {
         ? body.afterNote.replace(/[\r\n\t]/g, ' ').trim().slice(0, 120)
         : undefined;
 
-    if (!authorName || !comment || !Number.isFinite(rating) || rating < 1 || rating > 5) {
-      res.status(400).json({ error: 'Provide your name, a 1–5 star rating, and a short review.' });
+    if (!authorName || comment.length < 4 || !Number.isFinite(rating) || rating < 1 || rating > 5) {
+      res.status(400).json({
+        code: 'VALIDATION_ERROR',
+        error: 'Provide your name, a 1–5 star rating, and a short review (at least 4 characters).',
+      });
       return;
     }
-
-    // Mark review verified if this session holds a confirmed/seated/completed booking at this studio
-    const hasVerifiedBooking = Array.from(serverBookings.values()).some(
-      (b) =>
-        b.ownerSessionId === req.sessionId &&
-        b.shopId === shopId &&
-        (b.paymentVerified || b.state === 'confirmed' || b.state === 'seated' || b.state === 'completed')
-    );
 
     const review: StudioReview = {
       id: `rev-${crypto.randomUUID().slice(0, 8)}`,
@@ -1902,13 +2070,22 @@ async function startServer() {
       comment,
       beforeNote: beforeNote || undefined,
       afterNote: afterNote || undefined,
-      verifiedBooking: hasVerifiedBooking,
+      verifiedBooking: true,
+      verifiedVia: eligibility.verifiedVia,
+      bookingId: eligibility.eligibleBookingId,
+      giftId: eligibility.eligibleGiftId,
       createdAtIso: new Date().toISOString(),
     };
 
     const existing = studioReviews.get(shopId) ?? [];
     existing.unshift(review);
     studioReviews.set(shopId, existing);
+    serverReviewMeta.set(review.id, {
+      shopId,
+      ownerSessionId: req.sessionId || '',
+      bookingId: eligibility.eligibleBookingId,
+      giftId: eligibility.eligibleGiftId,
+    });
     void syncReviewToSupabase(review);
 
     const baseShop = shopById.get(shopId);
@@ -1917,7 +2094,12 @@ async function startServer() {
       baseShop?.rating ?? 4.8,
       baseShop?.reviewCount ?? 0
     );
-    res.status(201).json({ review, summary });
+    const nextEligibility = getCallerReviewEligibility(req.sessionId, shopId);
+    const responsePayload = { review, summary, eligibility: nextEligibility };
+    if (idem.key) {
+      reviewIdempotency.set(idem.key, responsePayload, Date.now(), idem.payloadHash);
+    }
+    res.status(201).json(responsePayload);
   });
 
   // Session-scoped customer booking history
@@ -2127,6 +2309,8 @@ async function startServer() {
       addOnIds?: unknown;
       customerName?: unknown;
       expectedSlotVersion?: unknown;
+      attributionSource?: unknown;
+      creatorRef?: unknown;
     };
 
     const customerName =
@@ -2260,9 +2444,17 @@ async function startServer() {
     }
 
     // Server-authoritative pricing calculation in integer kobo (never trust client amounts)
+    const attributionSource: BookingAttributionSource =
+      body?.attributionSource === 'direct_link' ? 'direct_link' : 'marketplace_discovery';
+    const creatorRef = sanitizeCreatorRef(body?.creatorRef);
     const addOnsTotalKobo = validAddOns.reduce((sum, a) => sum + nairaToKobo(a.priceNgn), 0);
-    const quotedPriceKobo = resolvedPriceKobo + addOnsTotalKobo;
-    const depositKobo = Math.min(quotedPriceKobo, resolvedDepositKobo + addOnsTotalKobo);
+    const baseSubtotalKobo = resolvedPriceKobo + addOnsTotalKobo;
+    const attributionSplit = calculateBookingAttributionSplit(baseSubtotalKobo, attributionSource);
+    const quotedPriceKobo = attributionSplit.totalCustomerKobo;
+    const depositKobo = Math.min(
+      quotedPriceKobo,
+      resolvedDepositKobo + addOnsTotalKobo + attributionSplit.platformFeeKobo
+    );
     const totalNgn = koboToNaira(quotedPriceKobo);
     const depositPaidNgn = koboToNaira(depositKobo);
     const balanceDueNgn = Math.max(0, totalNgn - depositPaidNgn);
@@ -2310,7 +2502,13 @@ async function startServer() {
 
     const { ownerSessionId: _omit, state: _state, ...publicTicket } = record;
     const responsePayload = {
-      ticket: publicTicket,
+      ticket: {
+        ...publicTicket,
+        attributionSource,
+        platformFeeKobo: attributionSplit.platformFeeKobo,
+        creatorRef,
+      },
+      attribution: attributionSplit,
       slotVersion: lockResult.currentVersion,
       paymentMode,
     };
@@ -2488,6 +2686,448 @@ async function startServer() {
     res.json({ verified: record.paymentVerified, paymentMode: record.paymentMode, ticket: publicTicket });
   });
 
+  // --- Gift / Diaspora Pre-Paid Deposit Bookings ---
+  app.post('/api/gifts', requireSession, (req: AuthedRequest, res: Response) => {
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    const callerKey = getClientKey(req);
+    if (!enforceRateLimit(mutationLimiter, callerKey, res, 'Too many gift requests. Please pause briefly.')) {
+      return;
+    }
+
+    const body = req.body as {
+      shopId?: unknown;
+      serviceId?: unknown;
+      senderName?: unknown;
+      recipientName?: unknown;
+      recipientPhone?: unknown;
+      note?: unknown;
+    };
+
+    const shopId = typeof body?.shopId === 'string' ? body.shopId.trim() : '';
+    const serviceId = typeof body?.serviceId === 'string' ? body.serviceId.trim() : '';
+    const senderName =
+      typeof body?.senderName === 'string' ? body.senderName.replace(/[\r\n\t]/g, ' ').trim().slice(0, 80) : '';
+    const recipientName =
+      typeof body?.recipientName === 'string'
+        ? body.recipientName.replace(/[\r\n\t]/g, ' ').trim().slice(0, 80)
+        : '';
+
+    const seededShop = shopById.get(shopId);
+    const partnerShop = !seededShop ? salonPartners.get(shopId) : undefined;
+
+    let shopName = '';
+    let district = 'Wuse II';
+    let city: GiftBookingRecord['city'] = 'Abuja';
+    let serviceName = '';
+    let depositKobo = 0;
+    let totalServiceKobo = 0;
+    let chairId: string | undefined;
+    let chairLabel: string | undefined;
+
+    if (seededShop) {
+      const srv = seededShop.services.find((s) => s.id === serviceId);
+      if (srv) {
+        shopName = seededShop.name;
+        district = seededShop.district;
+        city = (seededShop.city ?? 'Abuja') as GiftBookingRecord['city'];
+        serviceName = srv.name;
+        totalServiceKobo = nairaToKobo(srv.priceNgn);
+        depositKobo = nairaToKobo(srv.depositNgn);
+        chairId = `${seededShop.id}:chair-1`;
+        chairLabel = seededShop.leadStylist ? `${seededShop.leadStylist}'s Chair` : 'Chair 1';
+      }
+    } else if (partnerShop) {
+      const srv = partnerShop.services.find((s) => s.id === serviceId && s.isActive);
+      if (srv) {
+        shopName = partnerShop.studioName;
+        district = partnerShop.district;
+        city = (partnerShop.city === 'Lagos' || partnerShop.city === 'Port Harcourt'
+          ? partnerShop.city
+          : 'Abuja') as GiftBookingRecord['city'];
+        serviceName = srv.name;
+        totalServiceKobo = srv.priceKobo;
+        depositKobo = computeDepositKobo(srv.priceKobo, srv.depositBps);
+        const chair = partnerShop.chairs.find((c) => c.isActive);
+        chairId = chair?.id;
+        chairLabel = chair?.label;
+      }
+    }
+
+    if (!shopName || !serviceName || !senderName || !recipientName || depositKobo <= 0) {
+      res.status(400).json({ error: 'Please select a valid studio, service, sender name, and recipient name.' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+    const paymentMode = getPaymentMode();
+    const id = `gift-${crypto.randomUUID()}`;
+    const claimToken = `GIFT-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+    const paymentReference = `MNF-GIFT-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+    const virtualAccountNumber =
+      paymentMode === 'live' ? VIRTUAL_ACCOUNT_BOOKING : `9985${String(100000 + crypto.randomInt(899999))}`;
+
+    const gift: GiftBookingRecord = {
+      id,
+      claimToken,
+      paymentReference,
+      shopId,
+      shopName,
+      district,
+      city,
+      serviceId,
+      serviceName,
+      chairId,
+      chairLabel,
+      senderName,
+      recipientName,
+      recipientPhone:
+        typeof body?.recipientPhone === 'string' && body.recipientPhone.trim()
+          ? body.recipientPhone.trim().slice(0, 24)
+          : undefined,
+      note:
+        typeof body?.note === 'string' && body.note.trim()
+          ? body.note.replace(/[\r\n\t]/g, ' ').trim().slice(0, 120)
+          : undefined,
+      depositKobo,
+      paidKobo: 0,
+      totalServiceKobo,
+      status: 'pending_funding',
+      virtualAccountNumber,
+      bankName: paymentMode === 'live' ? VIRTUAL_BANK_NAME : 'Moniepoint MFB (Sandbox)',
+      expiresAt,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    giftBookings.set(gift.id, gift);
+    giftByPaymentRef.set(gift.paymentReference, gift.id);
+    giftByClaimToken.set(gift.claimToken, gift.id);
+
+    res.status(201).json({
+      gift,
+      fxReference: formatDiasporaReference(depositKobo),
+      paymentMode,
+    });
+  });
+
+  app.get('/api/gifts/:token', (req: Request, res: Response) => {
+    const token = String(req.params.token || '').trim().toUpperCase();
+    const id = giftByClaimToken.get(token);
+    const gift = id ? giftBookings.get(id) : undefined;
+    if (!gift) {
+      res.status(404).json({ code: 'GIFT_NOT_FOUND', error: 'Gift voucher not found.' });
+      return;
+    }
+    res.json({ gift, fxReference: formatDiasporaReference(gift.depositKobo) });
+  });
+
+  // Sandbox-only funding trigger routed through the exact same HMAC + reconciliation pipeline
+  app.post('/api/gifts/:token/sandbox-fund', requireSession, (req: AuthedRequest, res: Response) => {
+    if (getPaymentMode() === 'live' && IS_PROD) {
+      res.status(403).json({ code: 'SANDBOX_DISABLED', error: 'Sandbox funding is disabled in live mode.' });
+      return;
+    }
+    const token = String(req.params.token || '').trim().toUpperCase();
+    const id = giftByClaimToken.get(token);
+    const gift = id ? giftBookings.get(id) : undefined;
+    if (!gift) {
+      res.status(404).json({ code: 'GIFT_NOT_FOUND', error: 'Gift voucher not found.' });
+      return;
+    }
+    const eventBody = JSON.stringify({
+      eventType: 'SUCCESSFUL_TRANSACTION',
+      eventData: {
+        transactionReference: `SANDBOX-${Date.now()}`,
+        paymentReference: gift.paymentReference,
+        amountPaid: gift.depositKobo / 100,
+        paymentStatus: 'PAID',
+      },
+    });
+    const sig = computeWebhookSignature(eventBody);
+    if (!verifyWebhookSignature(eventBody, sig)) {
+      res.status(500).json({ error: 'Signature verification unavailable.' });
+      return;
+    }
+    const result = reconcileGiftPaymentState(gift, gift.depositKobo, 'PAID');
+    giftBookings.set(gift.id, result.nextGift);
+    res.json({
+      ok: true,
+      reconciled: { applied: result.applied, status: result.status },
+      gift: result.nextGift,
+    });
+  });
+
+  // Timing-safe HMAC-SHA512 Monnify webhook for Gift / Diaspora deposits (with dedupe & atomic reconciliation)
+  app.post('/api/webhooks/monnify-gift', (req: Request & { rawBody?: string }, res: Response) => {
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    const signature =
+      typeof req.headers['monnify-signature'] === 'string'
+        ? req.headers['monnify-signature'].trim()
+        : '';
+    const rawBody = req.rawBody || '';
+
+    if (!signature || !rawBody || !verifyWebhookSignature(rawBody, signature)) {
+      res.status(401).json({ error: 'Invalid signature' });
+      return;
+    }
+
+    const payload = req.body as {
+      eventType?: string;
+      transactionReference?: string;
+      eventData?: {
+        transactionReference?: string;
+        paymentReference?: string;
+        amountPaid?: number;
+        amountPaidKobo?: number;
+        paymentStatus?: string;
+      };
+      paymentReference?: string;
+      amountPaid?: number;
+      amountPaidKobo?: number;
+      paymentStatus?: string;
+    };
+
+    const data = payload?.eventData ?? payload;
+    const paymentRef = typeof data?.paymentReference === 'string' ? data.paymentReference.trim() : '';
+    const txRef = typeof data?.transactionReference === 'string' ? data.transactionReference.trim() : '';
+    const status = String(data?.paymentStatus || '').trim().toUpperCase();
+    const amountPaid = Number(data?.amountPaid ?? 0);
+    const paidKobo =
+      typeof data?.amountPaidKobo === 'number' && Number.isFinite(data.amountPaidKobo)
+        ? Math.round(data.amountPaidKobo)
+        : Math.round(amountPaid * 100);
+
+    if (!paymentRef) {
+      res.status(400).json({ error: 'Missing paymentReference' });
+      return;
+    }
+
+    const eventId = `monnify:gift:${txRef || paymentRef}:${payload?.eventType || status || 'tx'}`;
+    const payloadHash = hashPayload(rawBody);
+    const replayStatus = webhookReplayGuard.check(eventId, payloadHash);
+    if (replayStatus === 'duplicate') {
+      res.status(200).json({ ok: true, deduped: true });
+      return;
+    }
+    if (replayStatus === 'conflict') {
+      res.status(409).json({
+        code: 'WEBHOOK_PAYLOAD_CONFLICT',
+        error: 'Event identifier reused with conflicting payload.',
+      });
+      return;
+    }
+
+    const giftId = giftByPaymentRef.get(paymentRef);
+    const existingGift = giftId ? giftBookings.get(giftId) : undefined;
+    if (!existingGift) {
+      webhookReplayGuard.markProcessed(eventId, payloadHash);
+      res.status(200).json({ ok: true, reconciled: { applied: false, reason: 'NOT_FOUND' } });
+      return;
+    }
+
+    const reconciled = reconcileGiftPaymentState(existingGift, paidKobo, status);
+    if (reconciled.applied) {
+      giftBookings.set(existingGift.id, reconciled.nextGift);
+    }
+    webhookReplayGuard.markProcessed(eventId, payloadHash);
+
+    res.status(200).json({
+      ok: true,
+      deduped: false,
+      reconciled: {
+        applied: reconciled.applied,
+        reason: reconciled.reason,
+        status: reconciled.status,
+      },
+      gift: reconciled.nextGift,
+    });
+  });
+
+  // Idempotent recipient gift slot claim (409 SLOT_CONFLICT leaves gift_status = 'funded')
+  app.post('/api/gifts/claim', requireSession, (req: AuthedRequest, res: Response) => {
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    const idem = checkIdempotency(giftClaimIdempotency, req.sessionId, req, res);
+    if (idem.handled) return;
+
+    const body = req.body as {
+      claim_token?: unknown;
+      chair_id?: unknown;
+      slot_start_iso?: unknown;
+    };
+
+    const claimToken =
+      typeof body?.claim_token === 'string' ? body.claim_token.trim().toUpperCase() : '';
+    const chairId = typeof body?.chair_id === 'string' ? body.chair_id.trim() : '';
+    const slotStartIso = typeof body?.slot_start_iso === 'string' ? body.slot_start_iso.trim() : '';
+
+    if (!claimToken || !chairId || !slotStartIso) {
+      res.status(400).json({ error: 'Missing claim token, chair, or time slot.' });
+      return;
+    }
+
+    const giftId = giftByClaimToken.get(claimToken);
+    const gift = giftId ? giftBookings.get(giftId) : undefined;
+    if (!gift) {
+      res.status(404).json({ code: 'GIFT_NOT_FOUND', error: 'Gift voucher not found.' });
+      return;
+    }
+
+    if (gift.status === 'expired' || Date.parse(gift.expiresAt) < Date.now()) {
+      gift.status = 'expired';
+      gift.updatedAt = new Date().toISOString();
+      giftBookings.set(gift.id, gift);
+      res.status(410).json({
+        code: 'GIFT_EXPIRED',
+        gift_status: 'expired',
+        error: 'This gift voucher has expired.',
+      });
+      return;
+    }
+
+    if (gift.status === 'slot_claimed' && gift.claimedBookingId) {
+      const responsePayload = {
+        bookingId: gift.claimedBookingId,
+        gift_status: 'slot_claimed',
+        slotStartIso: gift.claimedSlotAt,
+        chairLabel: gift.chairLabel,
+      };
+      if (idem.key) {
+        giftClaimIdempotency.set(idem.key, responsePayload, Date.now(), idem.payloadHash);
+      }
+      res.status(200).json(responsePayload);
+      return;
+    }
+
+    if (gift.status !== 'funded') {
+      res.status(409).json({
+        code: 'GIFT_NOT_FUNDED',
+        gift_status: gift.status,
+        error: 'This gift deposit has not been confirmed yet.',
+      });
+      return;
+    }
+
+    const parsedStart = Date.parse(slotStartIso);
+    if (!Number.isFinite(parsedStart)) {
+      res.status(400).json({ error: 'Please select a valid date and time.' });
+      return;
+    }
+
+    const bookingId = `bk-gift-${crypto.randomUUID()}`;
+    const durationMin = 60;
+    const endMs = parsedStart + durationMin * 60 * 1000;
+    const reserved = chairRangeLedger.tryReserve(bookingId, chairId, parsedStart, endMs);
+
+    if (!reserved) {
+      const base = new Date(parsedStart);
+      const availableSlots = [2, 4, 24].map((hrs, idx) => ({
+        chairId: idx === 1 ? `${gift.shopId}:chair-2` : chairId,
+        chairLabel: idx === 1 ? 'Chair 2 (Backup)' : gift.chairLabel ?? 'Chair 1',
+        slotStartIso: new Date(base.getTime() + hrs * 3_600_000).toISOString(),
+      }));
+      res.status(409).json({
+        code: 'SLOT_CONFLICT',
+        gift_status: 'funded',
+        error: 'Someone grabbed that chair just now. Your gift deposit is still funded — pick another time.',
+        availableSlots,
+      });
+      return;
+    }
+
+    gift.status = 'slot_claimed';
+    gift.claimedSlotAt = new Date(parsedStart).toISOString();
+    gift.claimedBookingId = bookingId;
+    gift.updatedAt = new Date().toISOString();
+    giftBookings.set(gift.id, gift);
+
+    const record: ServerBookingRecord = {
+      id: bookingId,
+      queueCode: `GFT-0${queueSequence++}`,
+      shopId: gift.shopId,
+      shopName: gift.shopName,
+      district: gift.district,
+      serviceId: gift.serviceId,
+      serviceName: `${gift.serviceName} (Gift)`,
+      chairId,
+      chairLabel: gift.chairLabel ?? 'Chair 1',
+      startAtIso: gift.claimedSlotAt,
+      endAtIso: new Date(endMs).toISOString(),
+      customerName: gift.recipientName,
+      addOnNames: [],
+      totalNgn: koboToNaira(gift.totalServiceKobo),
+      quotedPriceKobo: gift.totalServiceKobo,
+      depositPaidNgn: koboToNaira(gift.paidKobo || gift.depositKobo),
+      depositKobo: gift.paidKobo || gift.depositKobo,
+      balanceDueNgn: Math.max(0, koboToNaira(gift.totalServiceKobo - (gift.paidKobo || gift.depositKobo))),
+      virtualAccountNumber: gift.virtualAccountNumber,
+      bankName: gift.bankName,
+      createdAtIso: new Date().toISOString(),
+      paymentReference: gift.paymentReference,
+      paymentVerified: true,
+      paymentMode: getPaymentMode(),
+      slotVersion: slotLedger.getVersion(`${gift.shopId}:${gift.serviceId}`),
+      state: 'confirmed',
+      status: 'Confirmed',
+      ownerSessionId: req.sessionId || '',
+    };
+    serverBookings.set(record.id, record);
+
+    const responsePayload = {
+      bookingId: record.id,
+      gift_status: 'slot_claimed',
+      slotStartIso: gift.claimedSlotAt,
+      chairLabel: gift.chairLabel,
+      ticket: {
+        ...record,
+        ownerSessionId: undefined,
+        state: undefined,
+      },
+    };
+    if (idem.key) {
+      giftClaimIdempotency.set(idem.key, responsePayload, Date.now(), idem.payloadHash);
+    }
+    res.status(200).json(responsePayload);
+  });
+
+  // --- Consumer AI Lookbook Credit Metering & Salon OS Tier Previews ---
+  app.get('/api/credits', requireSession, (req: AuthedRequest, res: Response) => {
+    const wallet = getOrCreateCreditWallet(req.sessionId || 'anon');
+    res.json({
+      balance: wallet.balance,
+      lifetimeGranted: wallet.lifetimeGranted,
+      lifetimeSpent: wallet.lifetimeSpent,
+      packs: CREDIT_PACKS,
+      salonTiers: SALON_SAAS_TIERS,
+    });
+  });
+
+  app.post('/api/credits/purchase', requireSession, (req: AuthedRequest, res: Response) => {
+    const callerKey = getClientKey(req);
+    if (!enforceRateLimit(mutationLimiter, callerKey, res, 'Too many credit purchases. Please pause briefly.')) {
+      return;
+    }
+    const body = req.body as { packId?: unknown };
+    const packId = typeof body?.packId === 'string' ? body.packId.trim() : '';
+    const pack = CREDIT_PACKS.find((p) => p.id === packId);
+    if (!pack) {
+      res.status(400).json({ error: 'Select a valid Lookbook credit pack.' });
+      return;
+    }
+    const wallet = getOrCreateCreditWallet(req.sessionId || 'anon');
+    wallet.balance += pack.credits;
+    wallet.lifetimeGranted += pack.credits;
+    res.status(201).json({
+      ok: true,
+      paymentMode: getPaymentMode(),
+      reference: `CRD-${Date.now()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`,
+      pack,
+      balance: wallet.balance,
+      lifetimeGranted: wallet.lifetimeGranted,
+      lifetimeSpent: wallet.lifetimeSpent,
+    });
+  });
+
   // Server-authoritative retail bag checkout with idempotency payload-hash guard
   app.post('/api/checkout', requireSession, (req: AuthedRequest, res: Response) => {
     const callerKey = getClientKey(req);
@@ -2508,6 +3148,7 @@ async function startServer() {
     const body = req.body as {
       items?: unknown;
       deliveryAddress?: unknown;
+      creatorRef?: unknown;
     };
 
     const rawItems = Array.isArray(body?.items)
@@ -2524,6 +3165,12 @@ async function startServer() {
       return;
     }
 
+    const creatorRef = sanitizeCreatorRef(body?.creatorRef);
+    const creatorSplit = calculateCreatorProductSplit(
+      nairaToKobo(summary.subtotalNgn),
+      creatorRef
+    );
+
     const address =
       typeof body?.deliveryAddress === 'string' && body.deliveryAddress.trim()
         ? body.deliveryAddress.replace(/[\r\n\t]/g, ' ').trim().slice(0, 120)
@@ -2536,6 +3183,7 @@ async function startServer() {
     const payload = {
       orderRef,
       ...summary,
+      creatorSplit,
       address,
       virtualAccountNumber: VIRTUAL_ACCOUNT_RETAIL,
       bankName: VIRTUAL_BANK_NAME,
@@ -2550,8 +3198,119 @@ async function startServer() {
     res.status(201).json(payload);
   });
 
-  app.post('/api/analyze-face', requireSession, async (req: AuthedRequest, res: Response) => {
+  // Persist or override customer face_shape + confidence + last_scanned_at on session preferences
+  const handleSaveCustomerFaceShape = (req: AuthedRequest, res: Response) => {
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
     const callerKey = getClientKey(req);
+    if (
+      !enforceRateLimit(
+        mutationLimiter,
+        callerKey,
+        res,
+        'Too many profile updates. Please pause a moment and try again.'
+      )
+    ) {
+      return;
+    }
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      faceShape?: unknown;
+      confidence?: unknown;
+      confidenceRatio?: unknown;
+      source?: unknown;
+      gender?: unknown;
+      lastScannedAt?: unknown;
+    };
+
+    const faceShape =
+      typeof body.faceShape === 'string' && ALLOWED_FACE_SHAPES.has(body.faceShape)
+        ? (body.faceShape as FaceShape)
+        : null;
+    if (!faceShape) {
+      res.status(400).json({
+        ok: false,
+        code: 'INVALID_FACE_SHAPE',
+        error: 'Choose a valid face shape (Oval, Round, Square, Diamond, Heart, or Oblong).',
+      });
+      return;
+    }
+
+    const source: 'gemini' | 'manual' = body.source === 'gemini' ? 'gemini' : 'manual';
+    const rawConf = body.confidenceRatio ?? body.confidence ?? (source === 'manual' ? 1 : 0);
+    const confidenceRatio = normalizeConfidenceRatio(rawConf);
+    const lastScannedAt =
+      typeof body.lastScannedAt === 'string' && !Number.isNaN(Date.parse(body.lastScannedAt))
+        ? new Date(body.lastScannedAt).toISOString()
+        : new Date().toISOString();
+    const hairContext =
+      body.gender === 'men' || body.gender === 'women' ? body.gender : undefined;
+
+    const existing = req.sessionId ? customerProfiles.get(req.sessionId) : undefined;
+    const updatedPrefs = mergeFaceShapeIntoPreferences(existing?.preferences, {
+      faceShape,
+      confidenceRatio,
+      source,
+      lastScannedAt,
+      hairContext,
+    });
+
+    if (req.sessionId) {
+      const profile: CustomerProfileRecord = existing?.profile ?? {
+        id: `cust-${req.sessionId}`,
+        role: 'customer',
+        fullName: 'Guest User',
+        displayHandle: 'guest',
+      };
+      customerProfiles.set(req.sessionId, { profile, preferences: updatedPrefs });
+    }
+
+    res.status(200).json({
+      ok: true,
+      preferences: updatedPrefs,
+      savedToProfile: true,
+      lastScannedAt,
+    });
+  };
+
+  app.post('/api/customer/face-shape', requireSession, handleSaveCustomerFaceShape);
+  app.patch('/api/customer/face-shape', requireSession, handleSaveCustomerFaceShape);
+
+  const deriveQualityFlags = (hints: Array<string | undefined>, framingOk: boolean): string[] => {
+    if (framingOk) {
+      return [];
+    }
+    const joined = hints.filter(Boolean).join(' ').toLowerCase();
+    const flags: string[] = [];
+    if (/\b(dark|dim|shadow|underexpos|overexpos|backlit|brighter|poor light|low light|harsh light)\b/.test(joined)) {
+      flags.push('low_light');
+    }
+    if (/\b(tilt|turn|profile|side angle|angled|off-center|not centered|crooked|ear)\b/.test(joined)) {
+      flags.push('side_angle');
+    }
+    if (/\b(forehead|brow|cap|hat|cover|occlud|bangs|glasses|obstruct)\b/.test(joined)) {
+      flags.push('occluded_forehead');
+    }
+    if (/\b(blur|blurry|steady|motion|out of focus|shake|shaky)\b/.test(joined)) {
+      flags.push('motion_blur');
+    }
+    if (flags.length === 0) flags.push('side_angle');
+    return Array.from(new Set(flags));
+  };
+
+  const toSlugStyleTag = (raw: string): string =>
+    raw
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 40) || 'low-taper';
+
+  // Hardened portrait scan handler mounted at both /api/scan (canonical) and /api/analyze-face (alias)
+  const handlePortraitScan = async (req: AuthedRequest, res: Response) => {
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    const callerKey = getClientKey(req);
+
     if (
       !enforceRateLimit(
         aiRateLimiter,
@@ -2563,7 +3322,7 @@ async function startServer() {
         aiDailyQuota,
         callerKey,
         res,
-        'Daily style scan allowance reached. Please try manual face-shape selection or return tomorrow.'
+        'Daily style scan allowance reached. Please try again tomorrow.'
       )
     ) {
       return;
@@ -2572,32 +3331,80 @@ async function startServer() {
     const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
       res.status(503).json({
-        error: 'Photo analysis is temporarily unavailable right now. Please select your face shape manually.',
+        ok: false,
+        code: 'AI_UNAVAILABLE',
+        error: 'AI_UNAVAILABLE',
+        message: 'Photo analysis is temporarily unavailable right now. Please try again shortly.',
       });
       return;
     }
 
-    const body = req.body as {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
       imageBase64?: unknown;
+      image_base64?: unknown;
       mimeType?: unknown;
+      image_mime?: unknown;
       gender?: unknown;
+      hair_context?: unknown;
+      grooming_lane?: unknown;
+      explicit_lane_override?: unknown;
       hairGoal?: unknown;
+      manual_override_shape?: unknown;
+      guest_id?: unknown;
     };
 
-    const gender =
-      typeof body?.gender === 'string' && ALLOWED_GENDERS.has(body.gender) ? body.gender : null;
-    const hairGoal =
+    const usesSnakeContract =
+      typeof body?.image_base64 === 'string' || typeof body?.hair_context === 'string';
+
+    const explicitLaneOverride = normalizeLaneValue(body?.explicit_lane_override);
+    const requestedLane = normalizeLaneValue(body?.grooming_lane);
+    const rawContext =
+      typeof body?.gender === 'string'
+        ? body.gender
+        : typeof body?.hair_context === 'string'
+        ? body.hair_context
+        : null;
+    const fallbackLane =
+      explicitLaneOverride ?? requestedLane ?? normalizeLaneValue(rawContext) ?? 'unisex';
+    const gender: 'men' | 'women' = laneToGender(fallbackLane);
+
+    const rawGoal =
       typeof body?.hairGoal === 'string' && ALLOWED_GOALS.has(body.hairGoal) ? body.hairGoal : null;
-    const mimeType =
-      typeof body?.mimeType === 'string' && ALLOWED_MIME_TYPES.has(body.mimeType)
+    const hairGoal =
+      rawGoal ?? (gender === 'women' ? 'Protective/Long' : 'Sharp/Executive');
+
+    const rawMime =
+      typeof body?.image_mime === 'string'
+        ? body.image_mime
+        : typeof body?.mimeType === 'string'
         ? body.mimeType
         : 'image/jpeg';
-    const base64Data =
-      typeof body?.imageBase64 === 'string' ? sanitizeBase64Image(body.imageBase64) : null;
+    const mimeType = ALLOWED_MIME_TYPES.has(rawMime) ? rawMime : 'image/jpeg';
 
-    if (!gender || !hairGoal || !base64Data) {
+    const rawBase64 =
+      typeof body?.image_base64 === 'string'
+        ? body.image_base64
+        : typeof body?.imageBase64 === 'string'
+        ? body.imageBase64
+        : null;
+    const base64Data = rawBase64 ? sanitizeBase64Image(rawBase64) : null;
+
+    const rawManualOverride =
+      typeof body?.manual_override_shape === 'string'
+        ? body.manual_override_shape.trim().toLowerCase()
+        : '';
+    const manualOverrideLower = ['oval', 'round', 'square', 'diamond', 'heart', 'oblong'].includes(
+      rawManualOverride
+    )
+      ? rawManualOverride
+      : undefined;
+
+    if (!gender || !base64Data) {
       res.status(400).json({
-        error: 'Please provide a clear JPG, PNG, or WebP selfie photo and try again.',
+        ok: false,
+        code: 'INVALID_IMAGE',
+        error: 'INVALID_IMAGE',
+        message: 'Please provide a clear JPG, PNG, or WebP selfie photo and try again.',
       });
       return;
     }
@@ -2605,7 +3412,7 @@ async function startServer() {
     try {
       const ai = new GoogleGenAI({
         apiKey,
-        httpOptions: { timeout: 25000, headers: { 'User-Agent': 'aistudio-build' } },
+        httpOptions: { timeout: 20_000, headers: { 'User-Agent': 'aistudio-build' } },
       });
 
       const parsed = (await analyzeWithRetry(ai, {
@@ -2613,10 +3420,16 @@ async function startServer() {
         mimeType,
         gender,
         hairGoal,
+        explicitLaneOverride,
       })) as {
         faceDetected?: boolean;
+        framingOk?: boolean;
+        lightingHint?: string;
         errorReason?: string;
         faceShape?: string;
+        subjectPresentation?: string;
+        presentationConfidence?: number;
+        facialHairDetected?: boolean;
         confidence?: number;
         proportionSummary?: string;
         recommendedStyles?: Array<{
@@ -2629,75 +3442,224 @@ async function startServer() {
         }>;
       };
 
+      const lightingHint =
+        typeof parsed.lightingHint === 'string' && parsed.lightingHint.trim()
+          ? parsed.lightingHint.trim().slice(0, 140)
+          : '';
+
       if (parsed.faceDetected === false) {
+        const qualityFlags = deriveQualityFlags([parsed.errorReason, lightingHint], false);
+        const prompt = buildRetakePrompt(parsed.errorReason || lightingHint);
         res.status(422).json({
-          error:
-            parsed.errorReason ||
-            'No clear face detected. Center your face in even daylight and try again.',
+          ok: false,
+          code: 'NO_FACE_DETECTED',
+          error: 'NO_FACE_DETECTED',
+          message: prompt,
+          framingOk: false,
+          quality_flags: qualityFlags,
+          lightingHint: lightingHint || 'Move to brighter light and center your face.',
+          retakePrompt: prompt,
         });
         return;
       }
 
-      const faceShape =
-        parsed.faceShape && ALLOWED_FACE_SHAPES.has(parsed.faceShape) ? parsed.faceShape : 'Oval';
-      const confidence = Math.max(
-        1,
-        Math.min(100, Math.round(Number(parsed.confidence) || 88))
+      const framingOk = parsed.framingOk !== false;
+      const rawConfidence = Number(parsed.confidence);
+      const confidenceRatio = normalizeConfidenceRatio(
+        Number.isFinite(rawConfidence) ? rawConfidence : 0.85
       );
+      const confidencePct = Math.max(1, Math.min(100, Math.round(confidenceRatio * 100)));
+      const qualityFlags = deriveQualityFlags([parsed.errorReason, lightingHint], framingOk);
+
+      const faceShape: FaceShape =
+        parsed.faceShape && ALLOWED_FACE_SHAPES.has(parsed.faceShape)
+          ? (parsed.faceShape as FaceShape)
+          : 'Oval';
+      const faceShapeLower = faceShape.toLowerCase();
+      const effectiveShapeLower = manualOverrideLower ?? faceShapeLower;
+
       const proportionSummary =
         typeof parsed.proportionSummary === 'string' && parsed.proportionSummary.trim()
           ? parsed.proportionSummary.trim()
           : 'Balanced facial thirds and jawline alignment calibrated for clean African hairline framing.';
 
-      const rawStyles = Array.isArray(parsed.recommendedStyles) ? parsed.recommendedStyles : [];
-      if (rawStyles.length === 0) {
-        res.status(502).json({
-          error: 'Could not generate recommendations from this photo. Please try again.',
+      const autoCommitted = shouldAutoRegisterFaceShape({ confidenceRatio, framingOk });
+
+      if (!autoCommitted && !usesSnakeContract) {
+        const reason = !framingOk
+          ? parsed.errorReason || lightingHint
+          : `Confidence was ${confidencePct}%. Move to brighter light and center your face, then retake.`;
+        const prompt = buildRetakePrompt(reason);
+        res.status(422).json({
+          ok: false,
+          code: !framingOk ? 'FRAMING_FAILED' : 'LOW_CONFIDENCE',
+          error: prompt,
+          message: prompt,
+          framingOk,
+          quality_flags: qualityFlags,
+          confidence: confidencePct,
+          confidenceRatio,
+          lightingHint: lightingHint || 'Move to brighter, even light and look straight ahead.',
+          retakePrompt: prompt,
         });
         return;
       }
 
-      const recommendedStyles = rawStyles.slice(0, 3).map((item) => ({
-        name: String(item.name || 'Tailored Abuja Style').trim(),
-        whyItFits: String(item.whyItFits || 'Complements your facial symmetry and hairline.').trim(),
-        estimatedPriceNGN: Math.max(2000, Math.round(Number(item.estimatedPriceNGN) || 15000)),
-        durationLabel: String(item.durationLabel || '1 hr').trim(),
-        mapFilterTag: String(
-          item.mapFilterTag ||
-            (gender === 'women'
-              ? 'Waist-Length Boho Knotless'
-              : 'Low Taper Fade + Sponge Curls')
-        ).trim(),
-        shopCategory:
-          item.shopCategory && ALLOWED_SHOP_CATEGORIES.has(item.shopCategory)
-            ? item.shopCategory
-            : gender === 'women'
-            ? 'Braids & Attachments'
-            : "Men's Fade & Beard Gear",
+      const rawStyles = Array.isArray(parsed.recommendedStyles) ? parsed.recommendedStyles : [];
+      if (rawStyles.length === 0) {
+        res.status(502).json({
+          ok: false,
+          code: 'EMPTY_RECOMMENDATIONS',
+          error: 'EMPTY_RECOMMENDATIONS',
+          message: 'Could not generate recommendations from this photo. Please try again.',
+        });
+        return;
+      }
+
+      const rawPresentation = String(parsed.subjectPresentation || '').trim().toLowerCase();
+      const subjectPresentation: SubjectPresentation =
+        rawPresentation === 'masculine' || rawPresentation === 'feminine'
+          ? rawPresentation
+          : 'ambiguous';
+      const presentationConfidence = normalizeConfidenceRatio(
+        Number.isFinite(Number(parsed.presentationConfidence))
+          ? Number(parsed.presentationConfidence)
+          : 0.5
+      );
+      const facialHairDetected = parsed.facialHairDetected === true;
+      const existingPrefs = req.sessionId ? customerProfiles.get(req.sessionId)?.preferences : undefined;
+
+      const effectiveLane = resolveEffectiveGroomingLane({
+        explicitLaneOverride,
+        subjectPresentation,
+        presentationConfidence,
+        facialHairDetected,
+        registeredLane: existingPrefs?.groomingLane ?? requestedLane,
+        fallbackContext: rawContext === 'women' ? 'women' : rawContext === 'men' ? 'men' : 'unisex',
+      });
+      const effectiveGender = laneToGender(effectiveLane);
+
+      // Strictly filter & backfill recommendations to the resolved grooming lane
+      const filteredDeck = filterAndBackfillStylesForLane(rawStyles, faceShape, effectiveLane);
+      const recommendedStyles = filteredDeck.map((item) => ({
+        name: item.name,
+        whyItFits: item.reason,
+        estimatedPriceNGN: item.priceNgn,
+        durationLabel: item.durationLabel,
+        mapFilterTag: item.styleTag,
+        shopCategory: item.shopCategory,
       }));
 
-      res.json({
+      const recommendedStyleTags = recommendedStyles.map((item) =>
+        toSlugStyleTag(item.mapFilterTag || item.name)
+      );
+
+      const lastScannedAt = new Date().toISOString();
+      let savedToProfile = false;
+
+      if (autoCommitted && req.sessionId) {
+        const existing = customerProfiles.get(req.sessionId);
+        const updatedPrefs = mergeFaceShapeIntoPreferences(existing?.preferences, {
+          faceShape,
+          confidenceRatio,
+          source: 'gemini',
+          lastScannedAt,
+          hairContext: effectiveGender,
+          groomingLane: effectiveLane,
+        });
+        updatedPrefs.hairContext = laneToHairContext(effectiveLane);
+        const profile: CustomerProfileRecord = existing?.profile ?? {
+          id: `cust-${req.sessionId}`,
+          role: 'customer',
+          fullName: 'Guest User',
+          displayHandle: 'guest',
+        };
+        customerProfiles.set(req.sessionId, { profile, preferences: updatedPrefs });
+        savedToProfile = true;
+      }
+
+      res.status(200).json({
+        ok: true,
+        // Snake-case scan-client.ts contract
+        face_shape: faceShapeLower,
+        effective_shape: effectiveShapeLower,
+        subject_presentation: subjectPresentation,
+        presentation_confidence: presentationConfidence,
+        facial_hair_detected: facialHairDetected,
+        grooming_lane: effectiveLane,
+        confidence: usesSnakeContract ? confidenceRatio : confidencePct,
+        auto_committed: autoCommitted,
+        saved_to_profile: savedToProfile,
+        quality_flags: qualityFlags,
+        proportion_summary: proportionSummary,
+        recommended_style_tags: recommendedStyleTags,
+        last_scanned_at: lastScannedAt,
+        recommended_styles: recommendedStyles,
+        // Legacy camelCase contract
         faceShape,
-        confidence,
+        subjectPresentation,
+        presentationConfidence,
+        facialHairDetected,
+        groomingLane: effectiveLane,
+        confidenceRatio,
+        confidencePct,
+        framingOk,
+        lightingHint: lightingHint || 'Clear framing and even lighting',
+        eligibleForAutoSave: autoCommitted,
+        savedToProfile,
+        lastScannedAt,
         proportionSummary,
         recommendedStyles,
       });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Vision analysis failed';
-      console.warn('[api/analyze-face] upstream issue:', msg.slice(0, 140));
+      console.warn('[api/scan] upstream issue:', msg.slice(0, 140));
       if (msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED')) {
         res.status(429).json({
-          error: 'Photo analysis is busy right now. Please pause a moment or select manually.',
+          ok: false,
+          code: 'QUOTA_EXHAUSTED',
+          error: 'QUOTA_EXHAUSTED',
+          message: 'Photo analysis is busy right now. Please pause a moment and try again.',
         });
         return;
       }
-      res.status(502).json({
-        error: 'Unable to analyze this photo right now. Please try again or select manually.',
+      if (
+        msg.toLowerCase().includes('timeout') ||
+        msg.toLowerCase().includes('aborted') ||
+        (err instanceof Error && err.name === 'AbortError')
+      ) {
+        res.status(504).json({
+          ok: false,
+          code: 'AI_TIMEOUT',
+          error: 'AI_TIMEOUT',
+          message: 'Photo analysis took too long. Please retry in even lighting.',
+        });
+        return;
+      }
+      if (msg === 'MALFORMED_AI_JSON' || msg === 'EMPTY_AI_RESPONSE') {
+        res.status(502).json({
+          ok: false,
+          code: 'MALFORMED_AI_JSON',
+          error: 'MALFORMED_AI_JSON',
+          message: 'Could not read scan results clearly. Please retry with even lighting.',
+        });
+        return;
+      }
+      res.status(500).json({
+        ok: false,
+        code: 'SCAN_FAILED',
+        error: 'SCAN_FAILED',
+        message: 'Unable to analyze this photo right now. Please try again shortly.',
       });
     }
-  });
+  };
+
+  app.post('/api/scan', requireSession, handlePortraitScan);
+  app.post('/api/analyze-face', requireSession, handlePortraitScan);
 
   app.post('/api/virtual-tryon', requireSession, async (req: AuthedRequest, res: Response) => {
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
     const callerKey = getClientKey(req);
     if (
       !enforceRateLimit(
@@ -3098,6 +4060,211 @@ async function startServer() {
         error: 'Unable to build your custom hair care guide right now. Please try again.',
       });
     }
+  });
+
+  // =========================================================================
+  // 24-Hour "Ask Friends" Style Polls (SHA-256 token hash + HMAC voter hash)
+  // =========================================================================
+  const PollCreateSchema = z.object({
+    groomingLane: z.enum(['masculine', 'feminine', 'unisex']),
+    primaryShape: z.enum(['oval', 'round', 'square', 'diamond', 'heart', 'oblong']),
+    secondaryShape: z.enum(['oval', 'round', 'square', 'diamond', 'heart', 'oblong']).nullable().optional(),
+    city: z.string().trim().min(1).max(40).default('Abuja'),
+    includePortraitPreview: z.boolean().optional().default(false),
+    options: z
+      .array(
+        z.object({
+          id: z.string().trim().min(1).max(80),
+          name: z.string().trim().min(1).max(80),
+          tier: z.string().trim().min(1).max(40),
+          styleTag: z.string().trim().min(1).max(40).default('custom'),
+          estimatedPriceNgn: z.number().int().min(0).max(5_000_000).optional(),
+          whyItFits: z.string().trim().max(220).default(''),
+        })
+      )
+      .min(1)
+      .max(3),
+  });
+
+  const PollVoteSchema = z.object({
+    optionSlot: z.union([z.literal(1), z.literal(2), z.literal(3)]),
+  });
+
+  const resolvePollVoterKey = (req: AuthedRequest): string => {
+    const guestHeader = String(req.header('X-GroomOS-Guest-Id') || '').trim();
+    const sessionId = req.sessionId || '';
+    const profileId = sessionId ? sessionUserIdMap.get(sessionId) || '' : '';
+    if (profileId) return `profile:${profileId}`;
+    if (sessionId) return `session:${sessionId}`;
+    if (guestHeader) return `guest:${guestHeader.slice(0, 64)}`;
+    return `anon:${req.ip || 'unknown'}:${String(req.header('user-agent') || '').slice(0, 48)}`;
+  };
+
+  app.post('/api/polls', requireSession, (req: AuthedRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const parsed = PollCreateSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        ok: false,
+        code: 'INVALID_POLL_PAYLOAD',
+        error: 'Please include 1 to 3 matched style options to start a poll.',
+      });
+      return;
+    }
+
+    const creatorSessionId = req.sessionId ?? null;
+    const creatorProfileId = creatorSessionId ? sessionUserIdMap.get(creatorSessionId) ?? null : null;
+
+    const { shareToken, summary } = stylePollStore.createPoll({
+      creatorSessionId,
+      creatorProfileId,
+      guestId: String(req.header('X-GroomOS-Guest-Id') || '').trim() || null,
+      groomingLane: parsed.data.groomingLane as PollGroomingLane,
+      primaryShape: parsed.data.primaryShape as PollFaceShape,
+      secondaryShape: (parsed.data.secondaryShape ?? null) as PollFaceShape | null,
+      city: parsed.data.city,
+      includePortraitPreview: parsed.data.includePortraitPreview,
+      options: parsed.data.options.map((opt, idx) => ({
+        slot: (idx + 1) as PollOptionSlot,
+        id: opt.id,
+        name: opt.name,
+        tier: opt.tier,
+        styleTag: opt.styleTag,
+        estimatedPriceNgn: opt.estimatedPriceNgn,
+        whyItFits: opt.whyItFits,
+      })),
+    });
+
+    res.status(201).json({
+      ok: true,
+      shareToken,
+      pollId: summary.pollId,
+      sharePath: `/?poll=${shareToken}`,
+      summary,
+    });
+  });
+
+  app.get('/api/polls/:token', optionalSession, (req: AuthedRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const token = String(req.params.token || '').trim();
+    const summary = stylePollStore.getPollSummary(token, resolvePollVoterKey(req));
+    if (!summary) {
+      res.status(404).json({
+        ok: false,
+        code: 'POLL_NOT_FOUND',
+        error: 'This poll link was not found or is no longer available.',
+      });
+      return;
+    }
+    res.status(200).json({ ok: true, summary });
+  });
+
+  app.post('/api/polls/:token/vote', optionalSession, (req: AuthedRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const token = String(req.params.token || '').trim();
+    const parsed = PollVoteSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        ok: false,
+        code: 'INVALID_OPTION_SLOT',
+        error: 'Choose option 1, 2, or 3 to cast your vote.',
+      });
+      return;
+    }
+    const result = stylePollStore.castVote(
+      token,
+      parsed.data.optionSlot as PollOptionSlot,
+      resolvePollVoterKey(req)
+    );
+    if (!result.ok) {
+      if (result.code === 'POLL_NOT_FOUND') {
+        res.status(404).json({ ok: false, code: result.code, error: 'Poll not found.' });
+        return;
+      }
+      if (result.code === 'POLL_EXPIRED') {
+        res.status(410).json({
+          ok: false,
+          code: 'POLL_EXPIRED',
+          error: 'This 24-hour poll has expired.',
+        });
+        return;
+      }
+      if (result.code === 'POLL_CLOSED') {
+        res.status(410).json({
+          ok: false,
+          code: 'POLL_CLOSED',
+          error: 'The poll creator has already closed voting.',
+        });
+        return;
+      }
+      res.status(400).json({ ok: false, code: result.code, error: 'Invalid option slot.' });
+      return;
+    }
+    res.status(200).json({
+      ok: true,
+      switched: result.switched,
+      summary: result.summary,
+    });
+  });
+
+  app.post('/api/polls/:token/close', requireSession, (req: AuthedRequest, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const token = String(req.params.token || '').trim();
+    const ownerSessionId = req.sessionId ?? null;
+    const ownerProfileId = ownerSessionId ? sessionUserIdMap.get(ownerSessionId) ?? null : null;
+    const result = stylePollStore.closePoll(token, ownerSessionId, ownerProfileId);
+    if (!result.ok) {
+      res.status(result.code === 'FORBIDDEN' ? 403 : 404).json({
+        ok: false,
+        code: result.code,
+        error: result.code === 'FORBIDDEN' ? 'Only the poll creator can close this poll.' : 'Poll not found.',
+      });
+      return;
+    }
+    res.status(200).json({ ok: true, summary: result.summary });
+  });
+
+  // Ensure unknown /api/* routes always return JSON (never SPA HTML)
+  app.all('/api/*', (_req: Request, res: Response) => {
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(404).json({
+      ok: false,
+      code: 'API_NOT_FOUND',
+      error: 'Requested endpoint was not found.',
+    });
+  });
+
+  // Global JSON error handler for body-parser errors (413 payload too large, 400 malformed JSON) and unexpected throws
+  app.use((err: Error & { status?: number; type?: string }, req: Request, res: Response, next: NextFunction) => {
+    if (!req.path.startsWith('/api/')) {
+      next(err);
+      return;
+    }
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    if (err.type === 'entity.too.large' || err.status === 413) {
+      res.status(413).json({
+        ok: false,
+        code: 'PAYLOAD_TOO_LARGE',
+        error: 'That photo is too large. Please try a smaller JPG, PNG, or WebP portrait.',
+      });
+      return;
+    }
+    if (err.type === 'entity.parse.failed' || err.status === 400) {
+      res.status(400).json({
+        ok: false,
+        code: 'MALFORMED_REQUEST_JSON',
+        error: 'Request data could not be read. Please refresh and try again.',
+      });
+      return;
+    }
+    console.warn('[api] unhandled error:', err.message?.slice(0, 140));
+    res.status(500).json({
+      ok: false,
+      code: 'INTERNAL_ERROR',
+      error: 'Something went wrong on our end. Please try again shortly.',
+    });
   });
 
   if (!IS_PROD) {

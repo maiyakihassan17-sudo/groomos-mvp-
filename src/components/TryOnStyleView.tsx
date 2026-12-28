@@ -25,6 +25,7 @@ import {
   BonusStyleOption,
   FaceShape,
   Gender,
+  ProductItem,
   SavedLookItem,
   SavedTryOnResult,
   ShopCategory,
@@ -70,6 +71,7 @@ import { BeforeAfterSlider } from './BeforeAfterSlider';
 import { LocationContextBar } from './LocationContextBar';
 import { BarberReceiptModal } from './BarberReceiptModal';
 import { AskFriendModal } from './AskFriendModal';
+import { matchCareKitForStyle } from '../utils/monetizationAndTiming';
 
 interface TryOnStyleViewProps {
   gender: Gender;
@@ -86,10 +88,12 @@ interface TryOnStyleViewProps {
   onBookStyleHere: (shopId: string, serviceId: string, styleName: string) => void;
   onShopCategory: (category: Exclude<ShopCategory, 'All'>, styleTag: string) => void;
   onNotify: (message: string, tone?: 'emerald' | 'amber' | 'cobalt' | 'obsidian') => void;
+  products?: ProductItem[];
+  creatorRef?: string | null;
+  onAddToCart?: (product: ProductItem) => void;
 }
 
 type CareTab = 'daily' | 'night' | 'wash';
-const FACE_SHAPES: FaceShape[] = ['Oval', 'Round', 'Square', 'Diamond', 'Heart', 'Oblong'];
 
 interface ImageSlotState {
   compressed: CompressedImageResult;
@@ -113,11 +117,13 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
   onBookStyleHere,
   onShopCategory,
   onNotify,
+  products = [],
+  creatorRef = null,
+  onAddToCart,
 }) => {
   const activeCity = resolveActiveCityName(userLocation);
   const [selfieSlot, setSelfieSlot] = useState<ImageSlotState | null>(null);
   const [referenceSlot, setReferenceSlot] = useState<ImageSlotState | null>(null);
-  const [manualFaceOverride, setManualFaceOverride] = useState<FaceShape | 'auto'>('auto');
 
   const [isCameraOpen, setIsCameraOpen] = useState(false);
   const [consentAction, setConsentAction] = useState<'camera' | 'upload' | null>(null);
@@ -461,8 +467,6 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
     setIsCareLoading(true);
     const careTimeoutId = window.setTimeout(() => careController.abort(), 35000);
 
-    const overrideShape = manualFaceOverride === 'auto' ? undefined : manualFaceOverride;
-
     void apiFetch('/api/style-fit-and-care', {
       method: 'POST',
       signal: careController.signal,
@@ -473,7 +477,6 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
         referenceMimeType: referenceSlot.compressed.mimeType,
         gender,
         styleName: referenceSlot.label,
-        manualFaceShapeOverride: overrideShape,
       }),
     })
       .then(async (res) => {
@@ -484,8 +487,7 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
 
         if (!res.ok || !json.hairCareRoutine || !Array.isArray(json.recommendedProducts)) {
           // Graceful manual fallback keeps 2 bonus styles and care guide usable even when vision is busy/offline
-          const fallbackShape: FaceShape =
-            overrideShape ?? SAMPLE_FACE_ASSETS[gender].faceShape;
+          const fallbackShape: FaceShape = SAMPLE_FACE_ASSETS[gender].faceShape;
           const fallbackBonus = buildBonusFaceShapeStyles(
             fallbackShape,
             gender,
@@ -511,9 +513,8 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
 
         const fit = json as StyleFitAndCareResponse;
         const resolvedShape: FaceShape =
-          fit.detectedFaceShape ?? overrideShape ?? SAMPLE_FACE_ASSETS[gender].faceShape;
-        const resolvedSource: 'gemini' | 'manual' =
-          overrideShape ? 'manual' : fit.faceShapeSource ?? 'gemini';
+          fit.detectedFaceShape ?? SAMPLE_FACE_ASSETS[gender].faceShape;
+        const resolvedSource: 'gemini' | 'manual' = fit.faceShapeSource ?? 'gemini';
         const bonusList =
           Array.isArray(fit.bonusStyles) && fit.bonusStyles.length >= 2
             ? fit.bonusStyles.slice(0, 2)
@@ -542,8 +543,7 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
       .catch((err: unknown) => {
         if (runIdRef.current !== currentRunId) return;
         const isAbort = err instanceof DOMException && err.name === 'AbortError';
-        const fallbackShape: FaceShape =
-          overrideShape ?? SAMPLE_FACE_ASSETS[gender].faceShape;
+        const fallbackShape: FaceShape = SAMPLE_FACE_ASSETS[gender].faceShape;
         const fallbackBonus = buildBonusFaceShapeStyles(
           fallbackShape,
           gender,
@@ -668,13 +668,13 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
   return (
     <div className="space-y-6">
       {/* Dual Input Card */}
-      <div className="rounded-2xl border border-[#E4E4E7] bg-white p-5 sm:p-6">
-        <div className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-[#F4F4F5]">
+      <div className="rounded-2xl border border-[#DDD6CA] bg-white p-5 sm:p-6">
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-[#EAE5DC]">
           <div>
-            <h2 className="text-sm font-semibold text-[#09090B]">
+            <h2 className="text-sm font-semibold text-[#181512]">
               Choose your portrait &amp; target style
             </h2>
-            <p className="mt-0.5 text-xs text-[#71717A]">
+            <p className="mt-0.5 text-xs text-[#5C554E]">
               Get stylist notes, 2 bonus face-shape matches, and a humidity-ready care guide.
             </p>
           </div>
@@ -682,7 +682,7 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
             <button
               type="button"
               onClick={handleResetTryOn}
-              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-[#E4E4E7] bg-white px-3 py-1.5 text-xs font-medium text-[#09090B] hover:bg-[#FAFAFA]"
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-[#DDD6CA] bg-white px-3 py-1.5 text-xs font-medium text-[#181512] hover:bg-[#F5F2EC]"
             >
               <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
               New Try-On
@@ -694,19 +694,19 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
           {/* Your Photo */}
           <div className="flex flex-col space-y-3">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-semibold text-[#09090B]">Your photo</span>
+              <span className="text-xs font-semibold text-[#181512]">Your photo</span>
               <button
                 type="button"
                 onClick={handleUseSampleSelfie}
                 disabled={isRunning}
-                className="inline-flex min-h-[34px] items-center gap-1 text-xs font-medium text-[#71717A] hover:text-[#09090B] disabled:opacity-50"
+                className="inline-flex min-h-[34px] items-center gap-1 text-xs font-medium text-[#5C554E] hover:text-[#181512] disabled:opacity-50"
               >
                 <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
                 Use Sample
               </button>
             </div>
 
-            <div className="relative overflow-hidden rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] aspect-[4/3]">
+            <div className="relative overflow-hidden rounded-xl border border-[#DDD6CA] bg-[#F5F2EC] aspect-[4/3]">
               {isCameraOpen ? (
                 <>
                   <video
@@ -724,7 +724,7 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
                         stopCameraStream();
                         setIsCameraOpen(false);
                       }}
-                      className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-[#09090B]/85 px-3.5 py-2 text-xs font-medium text-white"
+                      className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-[#181512]/85 px-3.5 py-2 text-xs font-medium text-white"
                     >
                       <X className="h-3.5 w-3.5" aria-hidden="true" />
                       Cancel
@@ -732,7 +732,7 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
                     <button
                       type="button"
                       onClick={handleCaptureSelfie}
-                      className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-white px-4 py-2 text-xs font-semibold text-[#09090B] shadow-md"
+                      className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-white px-4 py-2 text-xs font-semibold text-[#181512] shadow-md"
                     >
                       <Camera className="h-4 w-4" aria-hidden="true" />
                       Capture
@@ -744,20 +744,20 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
                   <img
                     src={selfieSlot.compressed.dataUrl}
                     alt="Selected portrait"
-                    className="h-full w-full bg-[#F4F4F5] object-cover object-top"
+                    className="h-full w-full bg-[#EAE5DC] object-cover object-top"
                   />
-                  <div className="absolute bottom-2.5 left-2.5 right-2.5 flex items-center justify-between gap-2 rounded-lg bg-[#09090B]/80 px-3 py-1.5 text-xs text-white backdrop-blur-sm">
+                  <div className="absolute bottom-2.5 left-2.5 right-2.5 flex items-center justify-between gap-2 rounded-lg bg-[#181512]/80 px-3 py-1.5 text-xs text-white backdrop-blur-sm">
                     <span className="truncate font-medium">{selfieSlot.label}</span>
                     <span className="text-[#34D399] font-medium shrink-0">Ready</span>
                   </div>
                 </>
               ) : (
                 <div className="flex h-full w-full flex-col items-center justify-center p-5 text-center">
-                  <Camera className="h-6 w-6 text-[#71717A]" aria-hidden="true" />
-                  <p className="mt-2 text-sm font-medium text-[#09090B]">
+                  <Camera className="h-6 w-6 text-[#5C554E]" aria-hidden="true" />
+                  <p className="mt-2 text-sm font-medium text-[#181512]">
                     Add a front-facing photo
                   </p>
-                  <p className="mt-1 text-xs text-[#71717A]">
+                  <p className="mt-1 text-xs text-[#5C554E]">
                     Even daylight keeps skin tone and hairline clear.
                   </p>
                 </div>
@@ -769,7 +769,7 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
                 type="button"
                 onClick={requestCamera}
                 disabled={isRunning}
-                className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl bg-[#09090B] px-3 py-2 text-xs font-medium text-white hover:bg-[#27272A] disabled:opacity-50 whitespace-nowrap"
+                className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl bg-[#181512] px-3 py-2 text-xs font-medium text-white hover:bg-[#27272A] disabled:opacity-50 whitespace-nowrap"
               >
                 <Camera className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                 <span>Take Photo</span>
@@ -788,14 +788,14 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
                 type="button"
                 onClick={requestUpload}
                 disabled={isRunning}
-                className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border border-[#E4E4E7] bg-white px-3 py-2 text-xs font-medium text-[#09090B] hover:bg-[#F4F4F5] disabled:opacity-50 whitespace-nowrap"
+                className="flex min-h-[44px] items-center justify-center gap-1.5 rounded-xl border border-[#DDD6CA] bg-white px-3 py-2 text-xs font-medium text-[#181512] hover:bg-[#EAE5DC] disabled:opacity-50 whitespace-nowrap"
               >
-                <Upload className="h-3.5 w-3.5 shrink-0 text-[#71717A]" aria-hidden="true" />
+                <Upload className="h-3.5 w-3.5 shrink-0 text-[#5C554E]" aria-hidden="true" />
                 <span>Upload Selfie</span>
               </button>
             </div>
 
-            <p className="text-[11px] text-[#71717A]">
+            <p className="text-[11px] text-[#5C554E]">
               Analyzed instantly, never stored. EXIF stripped on-device.
             </p>
 
@@ -803,11 +803,11 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
               <div
                 role="dialog"
                 aria-label="Photo privacy consent"
-                className="rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] p-3.5 space-y-2.5"
+                className="rounded-xl border border-[#DDD6CA] bg-[#F5F2EC] p-3.5 space-y-2.5"
               >
                 <div className="flex items-start gap-2 text-xs">
-                  <ShieldCheck className="h-4 w-4 text-[#059669] shrink-0 mt-0.5" aria-hidden="true" />
-                  <p className="text-[#71717A] leading-relaxed">
+                  <ShieldCheck className="h-4 w-4 text-[#1F6F50] shrink-0 mt-0.5" aria-hidden="true" />
+                  <p className="text-[#5C554E] leading-relaxed">
                     Location and camera metadata are removed on your device before analysis. Photos
                     are never saved on our servers.
                   </p>
@@ -816,14 +816,14 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
                   <button
                     type="button"
                     onClick={confirmConsent}
-                    className="min-h-[40px] flex-1 rounded-lg bg-[#09090B] px-3 py-1.5 text-xs font-medium text-white"
+                    className="min-h-[40px] flex-1 rounded-lg bg-[#181512] px-3 py-1.5 text-xs font-medium text-white"
                   >
                     Agree &amp; Continue
                   </button>
                   <button
                     type="button"
                     onClick={() => setConsentAction(null)}
-                    className="min-h-[40px] rounded-lg border border-[#E4E4E7] bg-white px-3 py-1.5 text-xs font-medium text-[#71717A]"
+                    className="min-h-[40px] rounded-lg border border-[#DDD6CA] bg-white px-3 py-1.5 text-xs font-medium text-[#5C554E]"
                   >
                     Cancel
                   </button>
@@ -835,7 +835,7 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
           {/* Style Reference */}
           <div className="flex flex-col space-y-3">
             <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-semibold text-[#09090B]">Style reference</span>
+              <span className="text-xs font-semibold text-[#181512]">Style reference</span>
               <div>
                 <input
                   ref={refInputRef}
@@ -848,7 +848,7 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
                 />
                 <label
                   htmlFor="tryon-reference-upload"
-                  className={`inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-[#09090B] hover:text-[#71717A] whitespace-nowrap ${
+                  className={`inline-flex cursor-pointer items-center gap-1 text-xs font-medium text-[#181512] hover:text-[#5C554E] whitespace-nowrap ${
                     isRunning ? 'pointer-events-none opacity-50' : ''
                   }`}
                 >
@@ -859,13 +859,13 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
             </div>
 
             {referenceSlot && !referenceSlot.presetId ? (
-              <div className="relative overflow-hidden rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] aspect-[4/3]">
+              <div className="relative overflow-hidden rounded-xl border border-[#DDD6CA] bg-[#F5F2EC] aspect-[4/3]">
                 <img
                   src={referenceSlot.compressed.dataUrl}
                   alt="Custom style reference"
                   className="h-full w-full object-cover object-top"
                 />
-                <div className="absolute bottom-2.5 left-2.5 right-2.5 flex items-center justify-between gap-2 rounded-lg bg-[#09090B]/80 px-3 py-1.5 text-xs text-white backdrop-blur-sm">
+                <div className="absolute bottom-2.5 left-2.5 right-2.5 flex items-center justify-between gap-2 rounded-lg bg-[#181512]/80 px-3 py-1.5 text-xs text-white backdrop-blur-sm">
                   <span className="truncate font-medium">{referenceSlot.label}</span>
                   <button
                     type="button"
@@ -892,27 +892,27 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
                       aria-pressed={selected}
                       className={`group flex flex-col overflow-hidden rounded-xl border text-left transition-colors bg-white ${
                         selected
-                          ? 'border-[#09090B] ring-1 ring-[#09090B]'
-                          : 'border-[#E4E4E7] hover:border-[#09090B]/40'
+                          ? 'border-[#181512] ring-1 ring-[#181512]'
+                          : 'border-[#DDD6CA] hover:border-[#181512]/40'
                       }`}
                     >
-                      <div className="relative aspect-[4/3] w-full overflow-hidden bg-[#F4F4F5]">
+                      <div className="relative aspect-[4/3] w-full overflow-hidden bg-[#EAE5DC]">
                         <img
                           src={preset.image}
                           alt={preset.name}
                           className="h-full w-full object-cover object-top"
                         />
                         {selected && (
-                          <span className="absolute top-2 right-2 flex h-5 w-5 items-center justify-center rounded-full bg-[#09090B] text-white">
+                          <span className="absolute top-2 right-2 flex h-5 w-5 items-center justify-center rounded-full bg-[#181512] text-white">
                             <Check className="h-3 w-3" aria-hidden="true" />
                           </span>
                         )}
                       </div>
                       <div className="p-2.5">
-                        <p className="truncate text-xs font-semibold text-[#09090B]">
+                        <p className="truncate text-xs font-semibold text-[#181512]">
                           {preset.name}
                         </p>
-                        <p className="mt-0.5 truncate text-[11px] text-[#71717A]">
+                        <p className="mt-0.5 truncate text-[11px] text-[#5C554E]">
                           {preset.subtitle}
                         </p>
                       </div>
@@ -924,35 +924,13 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
           </div>
         </div>
 
-        {/* Optional Face-Shape Override + Run CTA */}
-        <div className="mt-5 flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between border-t border-[#F4F4F5] pt-4">
-          <div className="w-full sm:w-56">
-            <label
-              htmlFor="tryon-face-override"
-              className="block text-[11px] font-medium text-[#71717A] mb-1"
-            >
-              Face shape (for 2 bonus matches)
-            </label>
-            <select
-              id="tryon-face-override"
-              value={manualFaceOverride}
-              onChange={(e) => setManualFaceOverride(e.target.value as FaceShape | 'auto')}
-              className="w-full min-h-[42px] rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] px-3 py-2 text-xs font-medium text-[#09090B] focus:border-[#09090B] focus:bg-white focus:outline-none"
-            >
-              <option value="auto">Auto-detect from photo</option>
-              {FACE_SHAPES.map((shape) => (
-                <option key={shape} value={shape}>
-                  Manual: {shape}
-                </option>
-              ))}
-            </select>
-          </div>
-
+        {/* Run CTA */}
+        <div className="mt-5 flex justify-end border-t border-[#EAE5DC] pt-4">
           <button
             type="button"
             onClick={handleRunTryOn}
             disabled={!selfieSlot || !referenceSlot}
-            className="inline-flex min-h-[44px] w-full sm:w-auto items-center justify-center gap-2 rounded-xl bg-[#09090B] px-5 py-2.5 text-sm font-medium text-white hover:bg-[#27272A] disabled:opacity-45 transition-colors whitespace-nowrap"
+            className="inline-flex min-h-[44px] w-full sm:w-auto items-center justify-center gap-2 rounded-xl bg-[#181512] px-5 py-2.5 text-sm font-medium text-white hover:bg-[#27272A] disabled:opacity-45 transition-colors whitespace-nowrap"
           >
             <Sparkles className="h-4 w-4 shrink-0" aria-hidden="true" />
             <span>{isRunning ? 'Analyzing...' : 'Build Style & Care Guide'}</span>
@@ -962,9 +940,9 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
         {inputError && (
           <div
             role="alert"
-            className="mt-4 rounded-xl border border-[#DC2626]/25 bg-[#DC2626]/5 p-3.5 text-xs"
+            className="mt-4 rounded-xl border border-[#A63A2B]/25 bg-[#A63A2B]/5 p-3.5 text-xs"
           >
-            <div className="flex items-start gap-2 text-[#DC2626]">
+            <div className="flex items-start gap-2 text-[#A63A2B]">
               <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
               <p className="font-medium leading-relaxed">{inputError}</p>
             </div>
@@ -987,10 +965,10 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
             <div className="space-y-3">
               <div className="flex flex-wrap items-end justify-between gap-2">
                 <div>
-                  <h3 className="text-sm font-semibold text-[#09090B]">
+                  <h3 className="text-sm font-semibold text-[#181512]">
                     Your 3-pick style deck
                   </h3>
-                  <p className="mt-0.5 text-[11px] font-medium text-[#71717A] tabular-nums">
+                  <p className="mt-0.5 text-[11px] font-medium text-[#5C554E] tabular-nums">
                     {savedTryOn.faceShapeSource === 'gemini' && savedTryOn.faceConfidence
                       ? `Vision Scan · ${savedTryOn.detectedFaceShape ?? 'Oval'} (${formatPercent(
                           savedTryOn.faceConfidence
@@ -1002,7 +980,7 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
                 <button
                   type="button"
                   onClick={() => setIsAskFriendOpen(true)}
-                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-[#E4E4E7] bg-white px-3 py-1.5 text-xs font-medium text-[#09090B] hover:border-[#09090B] transition-colors whitespace-nowrap"
+                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl border border-[#DDD6CA] bg-white px-3 py-1.5 text-xs font-medium text-[#181512] hover:border-[#181512] transition-colors whitespace-nowrap"
                 >
                   <Users className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                   <span>Ask a Friend</span>
@@ -1036,24 +1014,24 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
                           handleSelectStyleCard(option.id);
                         }
                       }}
-                      className={`snap-start shrink-0 w-[82%] sm:w-auto cursor-pointer flex flex-col justify-between rounded-2xl border p-3.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#09090B] ${
+                      className={`snap-start shrink-0 w-[82%] sm:w-auto cursor-pointer flex flex-col justify-between rounded-2xl border p-3.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#181512] ${
                         isActive
-                          ? 'border-[#09090B] bg-[#09090B] text-white'
-                          : 'border-[#E4E4E7] bg-white text-[#09090B] hover:border-[#09090B]/40'
+                          ? 'border-[#181512] bg-[#181512] text-white'
+                          : 'border-[#DDD6CA] bg-white text-[#181512] hover:border-[#181512]/40'
                       }`}
                     >
                       <div>
                         <div className="flex items-center justify-between gap-2 text-[11px]">
                           <span
                             className={`font-semibold whitespace-nowrap ${
-                              isActive ? 'text-[#34D399]' : 'text-[#059669]'
+                              isActive ? 'text-[#34D399]' : 'text-[#1F6F50]'
                             }`}
                           >
                             {commitment}
                           </span>
                           <span
                             className={`tabular-nums font-semibold shrink-0 ${
-                              isActive ? 'text-white' : 'text-[#09090B]'
+                              isActive ? 'text-white' : 'text-[#181512]'
                             }`}
                           >
                             {option.fitAndCare.matchScore}/100
@@ -1064,7 +1042,7 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
                         </p>
                         <p
                           className={`mt-0.5 text-[11px] ${
-                            isActive ? 'text-white/70' : 'text-[#71717A]'
+                            isActive ? 'text-white/70' : 'text-[#5C554E]'
                           }`}
                         >
                           {option.isTarget ? 'Target style' : `Bonus 0${idx}`} ·{' '}
@@ -1072,7 +1050,7 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
                         </p>
                         <p
                           className={`mt-1.5 text-[11px] leading-relaxed line-clamp-2 ${
-                            isActive ? 'text-white/80' : 'text-[#71717A]'
+                            isActive ? 'text-white/80' : 'text-[#5C554E]'
                           }`}
                         >
                           {option.whyItFits}
@@ -1083,7 +1061,7 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
                         className={`mt-3 pt-2.5 border-t flex items-center justify-between gap-2 text-[11px] ${
                           isActive
                             ? 'border-white/15 text-white/85'
-                            : 'border-[#F4F4F5] text-[#52525B]'
+                            : 'border-[#EAE5DC] text-[#5C554E]'
                         }`}
                       >
                         <button
@@ -1108,10 +1086,10 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
                             isSaved
                               ? isActive
                                 ? 'text-[#34D399]'
-                                : 'text-[#059669]'
+                                : 'text-[#1F6F50]'
                               : isActive
                               ? 'text-white/80 hover:text-white'
-                              : 'text-[#71717A] hover:text-[#09090B]'
+                              : 'text-[#5C554E] hover:text-[#181512]'
                           }`}
                         >
                           <Bookmark
@@ -1142,33 +1120,33 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
               aria-live="polite"
               className="grid grid-cols-1 gap-5 lg:grid-cols-12 animate-pulse"
             >
-              <div className="lg:col-span-6 rounded-2xl border border-[#E4E4E7] bg-white p-5 sm:p-6 space-y-4">
-                <div className="h-3 w-36 rounded bg-[#F4F4F5]" />
-                <div className="h-9 w-24 rounded bg-[#E4E4E7]" />
-                <div className="h-20 w-full rounded-xl bg-[#F4F4F5]" />
+              <div className="lg:col-span-6 rounded-2xl border border-[#DDD6CA] bg-white p-5 sm:p-6 space-y-4">
+                <div className="h-3 w-36 rounded bg-[#EAE5DC]" />
+                <div className="h-9 w-24 rounded bg-[#DDD6CA]" />
+                <div className="h-20 w-full rounded-xl bg-[#EAE5DC]" />
               </div>
-              <div className="lg:col-span-6 rounded-2xl border border-[#E4E4E7] bg-white p-5 sm:p-6 space-y-4">
-                <div className="h-5 w-48 rounded bg-[#E4E4E7]" />
-                <div className="h-10 w-full rounded-xl bg-[#F4F4F5]" />
-                <div className="h-24 w-full rounded-xl bg-[#F4F4F5]" />
+              <div className="lg:col-span-6 rounded-2xl border border-[#DDD6CA] bg-white p-5 sm:p-6 space-y-4">
+                <div className="h-5 w-48 rounded bg-[#DDD6CA]" />
+                <div className="h-10 w-full rounded-xl bg-[#EAE5DC]" />
+                <div className="h-24 w-full rounded-xl bg-[#EAE5DC]" />
               </div>
             </div>
           ) : activeStyleOption ? (
             <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
-              <div className="lg:col-span-6 rounded-2xl border border-[#E4E4E7] bg-white p-5 sm:p-6 space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#F4F4F5] pb-4">
+              <div className="lg:col-span-6 rounded-2xl border border-[#DDD6CA] bg-white p-5 sm:p-6 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#EAE5DC] pb-4">
                   <div>
-                    <p className="text-xs font-medium text-[#71717A]">
+                    <p className="text-xs font-medium text-[#5C554E]">
                       {activeStyleOption.isTarget ? 'Target style assessment' : 'Bonus match assessment'}
                     </p>
-                    <h3 className="mt-0.5 text-base font-semibold text-[#09090B]">
+                    <h3 className="mt-0.5 text-base font-semibold text-[#181512]">
                       {activeStyleOption.name}
                     </h3>
                     <div className="mt-1 flex items-baseline gap-1">
-                      <span className="text-3xl font-bold text-[#09090B] tabular-nums">
+                      <span className="text-3xl font-bold text-[#181512] tabular-nums">
                         {activeStyleOption.fitAndCare.matchScore}
                       </span>
-                      <span className="text-sm font-medium text-[#71717A] tabular-nums">/100</span>
+                      <span className="text-sm font-medium text-[#5C554E] tabular-nums">/100</span>
                     </div>
                   </div>
                   {(() => {
@@ -1182,8 +1160,8 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
                 </div>
 
                 <div>
-                  <p className="text-xs font-semibold text-[#09090B]">What to tell your stylist</p>
-                  <p className="mt-1.5 text-sm leading-relaxed text-[#52525B]">
+                  <p className="text-xs font-semibold text-[#181512]">What to tell your stylist</p>
+                  <p className="mt-1.5 text-sm leading-relaxed text-[#5C554E]">
                     {activeStyleOption.fitAndCare.whyAndSuggestions}
                   </p>
                 </div>
@@ -1210,7 +1188,7 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
                         })
                       );
                     }}
-                    className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-[#09090B] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#27272A] transition-colors whitespace-nowrap"
+                    className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-[#181512] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#27272A] transition-colors whitespace-nowrap"
                   >
                     <ReceiptText className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                     <span>Barber Receipt</span>
@@ -1218,7 +1196,7 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
                   <button
                     type="button"
                     onClick={() => onBookLook(activeStyleOption.mapFilterTag)}
-                    className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-[#E4E4E7] bg-white px-3.5 py-2 text-xs font-medium text-[#09090B] hover:border-[#09090B] whitespace-nowrap"
+                    className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-[#DDD6CA] bg-white px-3.5 py-2 text-xs font-medium text-[#181512] hover:border-[#181512] whitespace-nowrap"
                   >
                     <MapPin className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                     <span>See on Map</span>
@@ -1227,7 +1205,7 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
                     href={buildTryOnWhatsAppUrl(activeStyleOption.name, activeStyleOption.fitAndCare)}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-[#E4E4E7] bg-white px-3.5 py-2 text-xs font-medium text-[#09090B] hover:bg-[#FAFAFA] whitespace-nowrap"
+                    className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-[#DDD6CA] bg-white px-3.5 py-2 text-xs font-medium text-[#181512] hover:bg-[#F5F2EC] whitespace-nowrap"
                   >
                     <Share2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                     <span>Share Brief</span>
@@ -1235,13 +1213,13 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
                 </div>
               </div>
 
-              <div className="lg:col-span-6 rounded-2xl border border-[#E4E4E7] bg-white p-5 sm:p-6 flex flex-col justify-between gap-4">
+              <div className="lg:col-span-6 rounded-2xl border border-[#DDD6CA] bg-white p-5 sm:p-6 flex flex-col justify-between gap-4">
                 <div>
-                  <div className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-[#F4F4F5]">
-                    <h3 className="text-sm font-semibold text-[#09090B]">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-4 border-b border-[#EAE5DC]">
+                    <h3 className="text-sm font-semibold text-[#181512]">
                       {activeCity} hair care &amp; grow-out
                     </h3>
-                    <span className="font-mono text-xs font-medium text-[#059669] tabular-nums">
+                    <span className="font-mono text-xs font-medium text-[#1F6F50] tabular-nums">
                       {activeStyleOption.fitAndCare.hairCareRoutine.expectedLifespan}
                     </span>
                   </div>
@@ -1249,7 +1227,7 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
                   <div
                     role="tablist"
                     aria-label="Hair care schedule"
-                    className="mt-4 grid grid-cols-3 gap-1 rounded-xl bg-[#F4F4F5] p-1"
+                    className="mt-4 grid grid-cols-3 gap-1 rounded-xl bg-[#EAE5DC] p-1"
                   >
                     {(
                       [
@@ -1266,8 +1244,8 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
                         onClick={() => setActiveCareTab(tab.id)}
                         className={`min-h-[38px] rounded-lg px-2 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
                           activeCareTab === tab.id
-                            ? 'bg-white text-[#09090B] shadow-sm'
-                            : 'text-[#71717A] hover:text-[#09090B]'
+                            ? 'bg-white text-[#181512] shadow-sm'
+                            : 'text-[#5C554E] hover:text-[#181512]'
                         }`}
                       >
                         {tab.label}
@@ -1277,40 +1255,40 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
 
                   <div className="mt-4 min-h-[70px]">
                     {activeCareTab === 'daily' && (
-                      <p className="text-sm leading-relaxed text-[#52525B]">
+                      <p className="text-sm leading-relaxed text-[#5C554E]">
                         {activeStyleOption.fitAndCare.hairCareRoutine.daily}
                       </p>
                     )}
                     {activeCareTab === 'night' && (
-                      <p className="text-sm leading-relaxed text-[#52525B]">
+                      <p className="text-sm leading-relaxed text-[#5C554E]">
                         {activeStyleOption.fitAndCare.hairCareRoutine.nighttime}
                       </p>
                     )}
                     {activeCareTab === 'wash' && (
-                      <p className="text-sm leading-relaxed text-[#52525B]">
+                      <p className="text-sm leading-relaxed text-[#5C554E]">
                         {activeStyleOption.fitAndCare.hairCareRoutine.washAndRefresh}
                       </p>
                     )}
                   </div>
 
                   {/* Abuja Weather Grow-Out Checkpoints */}
-                  <div className="mt-4 pt-4 border-t border-[#F4F4F5] space-y-2.5">
-                    <p className="text-xs font-semibold text-[#09090B]">
+                  <div className="mt-4 pt-4 border-t border-[#EAE5DC] space-y-2.5">
+                    <p className="text-xs font-semibold text-[#181512]">
                       Grow-out checkpoints
                     </p>
-                    <div className="divide-y divide-[#F4F4F5]">
+                    <div className="divide-y divide-[#EAE5DC]">
                       {buildGrowOutTimeline(activeStyleOption.name, savedTryOn.gender).map(
                         (checkpoint) => (
                           <div key={checkpoint.phase} className="py-2 first:pt-0 last:pb-0">
                             <div className="flex items-center justify-between gap-2 text-[11px]">
-                              <span className="font-semibold text-[#09090B]">
+                              <span className="font-semibold text-[#181512]">
                                 {checkpoint.phase}
                               </span>
-                              <span className="text-[#71717A] tabular-nums whitespace-nowrap">
+                              <span className="text-[#5C554E] tabular-nums whitespace-nowrap">
                                 {checkpoint.timingLabel}
                               </span>
                             </div>
-                            <p className="mt-0.5 text-xs leading-relaxed text-[#71717A]">
+                            <p className="mt-0.5 text-xs leading-relaxed text-[#5C554E]">
                               {checkpoint.tip}
                             </p>
                           </div>
@@ -1353,8 +1331,8 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
                       }}
                       className={`inline-flex min-h-[42px] w-full items-center justify-center gap-2 rounded-xl border px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
                         existingReminder
-                          ? 'border-[#059669]/40 bg-[#059669]/5 text-[#059669]'
-                          : 'border-[#E4E4E7] bg-[#FAFAFA] text-[#09090B] hover:border-[#09090B]'
+                          ? 'border-[#1F6F50]/40 bg-[#1F6F50]/5 text-[#1F6F50]'
+                          : 'border-[#DDD6CA] bg-[#F5F2EC] text-[#181512] hover:border-[#181512]'
                       }`}
                     >
                       {existingReminder ? (
@@ -1388,13 +1366,13 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
 
           {/* Closest Matching Salons for the Active Style */}
           {rankedSalonsForActive.length > 0 && activeStyleOption && (
-            <div className="rounded-2xl border border-[#E4E4E7] bg-white p-5 sm:p-6 space-y-3.5">
+            <div className="rounded-2xl border border-[#DDD6CA] bg-white p-5 sm:p-6 space-y-3.5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h3 className="text-sm font-semibold text-[#09090B]">
+                  <h3 className="text-sm font-semibold text-[#181512]">
                     Closest studios for {activeStyleOption.name}
                   </h3>
-                  <p className="mt-0.5 text-xs text-[#71717A]">
+                  <p className="mt-0.5 text-xs text-[#5C554E]">
                     Ranked from {userLocation.label}
                   </p>
                 </div>
@@ -1404,25 +1382,25 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
                 {rankedSalonsForActive.map((match) => (
                   <div
                     key={`${activeStyleOption.id}-${match.shop.id}`}
-                    className="rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] p-4 flex flex-col justify-between gap-3"
+                    className="rounded-xl border border-[#DDD6CA] bg-[#F5F2EC] p-4 flex flex-col justify-between gap-3"
                   >
                     <div className="space-y-1">
                       <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] tabular-nums">
                         {match.isSpecialtyMatch && (
-                          <span className="font-semibold text-[#059669]">Specialty match</span>
+                          <span className="font-semibold text-[#1F6F50]">Specialty match</span>
                         )}
-                        <span className="text-[#71717A]">
+                        <span className="text-[#5C554E]">
                           {match.distanceKm.toFixed(1)} km
                         </span>
-                        <span className="inline-flex items-center gap-0.5 text-[#71717A]">
+                        <span className="inline-flex items-center gap-0.5 text-[#5C554E]">
                           <Clock className="h-3 w-3" aria-hidden="true" />
                           {match.travelMin} min
                         </span>
                       </div>
-                      <h4 className="text-sm font-semibold text-[#09090B]">{match.shop.name}</h4>
-                      <p className="text-xs text-[#71717A] tabular-nums">
+                      <h4 className="text-sm font-semibold text-[#181512]">{match.shop.name}</h4>
+                      <p className="text-xs text-[#5C554E] tabular-nums">
                         {match.shop.district} · From{' '}
-                        <strong className="text-[#09090B]">
+                        <strong className="text-[#181512]">
                           {formatNaira(match.startingPriceNgn)}
                         </strong>
                       </p>
@@ -1437,7 +1415,7 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
                           match.matchedServiceName
                         )
                       }
-                      className="inline-flex min-h-[42px] w-full items-center justify-center gap-1.5 rounded-xl bg-[#09090B] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#27272A] transition-colors whitespace-nowrap"
+                      className="inline-flex min-h-[42px] w-full items-center justify-center gap-1.5 rounded-xl bg-[#181512] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#27272A] transition-colors whitespace-nowrap"
                     >
                       Book This Style Here
                     </button>
@@ -1448,13 +1426,13 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
           )}
 
           {/* Independent Visual Preview Panel */}
-          <div className="rounded-2xl border border-[#E4E4E7] bg-white p-5 sm:p-6">
-            <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-[#F4F4F5]">
+          <div className="rounded-2xl border border-[#DDD6CA] bg-white p-5 sm:p-6">
+            <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-[#EAE5DC]">
               <div>
-                <p className="text-xs font-medium text-[#71717A]">
+                <p className="text-xs font-medium text-[#5C554E]">
                   Visual preview · {savedTryOn.referenceLabel}
                 </p>
-                <h3 className="mt-0.5 text-base font-semibold text-[#09090B]">
+                <h3 className="mt-0.5 text-base font-semibold text-[#181512]">
                   Before &amp; After
                 </h3>
               </div>
@@ -1463,7 +1441,7 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
                 <button
                   type="button"
                   onClick={handleDownloadPreview}
-                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-[#E4E4E7] bg-white px-3.5 py-2 text-xs font-medium text-[#09090B] hover:bg-[#FAFAFA]"
+                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-[#DDD6CA] bg-white px-3.5 py-2 text-xs font-medium text-[#181512] hover:bg-[#F5F2EC]"
                 >
                   <Download className="h-3.5 w-3.5" aria-hidden="true" />
                   Download
@@ -1481,10 +1459,10 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
                 <div
                   role="status"
                   aria-live="polite"
-                  className="mx-auto max-w-md aspect-[3/4] rounded-2xl bg-[#F4F4F5] animate-pulse flex flex-col items-center justify-center p-6 text-center gap-2"
+                  className="mx-auto max-w-md aspect-[3/4] rounded-2xl bg-[#EAE5DC] animate-pulse flex flex-col items-center justify-center p-6 text-center gap-2"
                 >
                   <Sparkles className="h-6 w-6 text-[#A1A1AA]" aria-hidden="true" />
-                  <p className="text-xs font-medium text-[#71717A]">
+                  <p className="text-xs font-medium text-[#5C554E]">
                     Checking visual preview availability...
                   </p>
                 </div>
@@ -1492,15 +1470,15 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
                 <div className="space-y-4">
                   <div
                     role="status"
-                    className="rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
+                    className="rounded-xl border border-[#DDD6CA] bg-[#F5F2EC] p-4 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
                   >
                     <div className="flex items-start gap-3">
-                      <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-white border border-[#E4E4E7] text-[#52525B]">
+                      <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-white border border-[#DDD6CA] text-[#5C554E]">
                         <ImageOff className="h-4 w-4" aria-hidden="true" />
                       </div>
                       <div>
-                        <p className="text-sm font-semibold text-[#09090B]">Preview Unavailable</p>
-                        <p className="mt-0.5 text-xs leading-relaxed text-[#71717A]">
+                        <p className="text-sm font-semibold text-[#181512]">Preview Unavailable</p>
+                        <p className="mt-0.5 text-xs leading-relaxed text-[#5C554E]">
                           {savedTryOn.tryOnError ||
                             'Photo rendering is unavailable right now. Your personalized style match and care guide are ready above.'}
                         </p>
@@ -1510,14 +1488,14 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
                       type="button"
                       onClick={handleRetryPreview}
                       disabled={!selfieSlot || !referenceSlot || isPreviewLoading}
-                      className="inline-flex min-h-[40px] items-center justify-center rounded-xl border border-[#E4E4E7] bg-white px-4 py-2 text-xs font-medium text-[#09090B] hover:border-[#09090B] disabled:opacity-50 whitespace-nowrap shrink-0"
+                      className="inline-flex min-h-[40px] items-center justify-center rounded-xl border border-[#DDD6CA] bg-white px-4 py-2 text-xs font-medium text-[#181512] hover:border-[#181512] disabled:opacity-50 whitespace-nowrap shrink-0"
                     >
                       Retry Preview
                     </button>
                   </div>
 
                   <div className="grid grid-cols-2 gap-3 max-w-lg mx-auto">
-                    <div className="overflow-hidden rounded-xl border border-[#E4E4E7] bg-[#FAFAFA]">
+                    <div className="overflow-hidden rounded-xl border border-[#DDD6CA] bg-[#F5F2EC]">
                       <div className="aspect-[3/4]">
                         <img
                           src={savedTryOn.beforeDataUrl}
@@ -1525,12 +1503,12 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
                           className="h-full w-full object-cover object-top"
                         />
                       </div>
-                      <p className="px-3 py-2 text-xs font-medium text-[#09090B] border-t border-[#F4F4F5] bg-white truncate">
+                      <p className="px-3 py-2 text-xs font-medium text-[#181512] border-t border-[#EAE5DC] bg-white truncate">
                         Your photo
                       </p>
                     </div>
                     {referenceSlot && (
-                      <div className="overflow-hidden rounded-xl border border-[#E4E4E7] bg-[#FAFAFA]">
+                      <div className="overflow-hidden rounded-xl border border-[#DDD6CA] bg-[#F5F2EC]">
                         <div className="aspect-[3/4]">
                           <img
                             src={referenceSlot.compressed.dataUrl}
@@ -1538,7 +1516,7 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
                             className="h-full w-full object-cover object-top"
                           />
                         </div>
-                        <p className="px-3 py-2 text-xs font-medium text-[#09090B] border-t border-[#F4F4F5] bg-white truncate">
+                        <p className="px-3 py-2 text-xs font-medium text-[#181512] border-t border-[#EAE5DC] bg-white truncate">
                           {savedTryOn.referenceLabel}
                         </p>
                       </div>
@@ -1551,32 +1529,32 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
 
           {/* Care Kit Strip for Active Style */}
           {activeStyleOption && (
-            <div className="rounded-2xl border border-[#E4E4E7] bg-white p-5 sm:p-6 space-y-4">
+            <div className="rounded-2xl border border-[#DDD6CA] bg-white p-5 sm:p-6 space-y-4">
               <div>
-                <h3 className="text-sm font-semibold text-[#09090B]">
+                <h3 className="text-sm font-semibold text-[#181512]">
                   Kit to keep {activeStyleOption.name} fresh
                 </h3>
-                <p className="mt-0.5 text-xs text-[#71717A]">
+                <p className="mt-0.5 text-xs text-[#5C554E]">
                   Jump straight to verified {activeCity} stockists.
                 </p>
               </div>
 
-              <div className="divide-y divide-[#F4F4F5]">
+              <div className="divide-y divide-[#EAE5DC]">
                 {activeStyleOption.fitAndCare.recommendedProducts.map((item, idx) => (
                   <div
                     key={`${item.name}-${idx}`}
                     className="py-3.5 first:pt-1 last:pb-1 flex items-center justify-between gap-3"
                   >
                     <div className="min-w-0">
-                      <p className="text-[11px] text-[#71717A]">{item.shopCategory}</p>
-                      <h4 className="text-sm font-semibold text-[#09090B] truncate">{item.name}</h4>
-                      <p className="mt-0.5 text-xs text-[#71717A] line-clamp-2">{item.purpose}</p>
+                      <p className="text-[11px] text-[#5C554E]">{item.shopCategory}</p>
+                      <h4 className="text-sm font-semibold text-[#181512] truncate">{item.name}</h4>
+                      <p className="mt-0.5 text-xs text-[#5C554E] line-clamp-2">{item.purpose}</p>
                     </div>
 
                     <button
                       type="button"
                       onClick={() => onShopCategory(item.shopCategory, item.name)}
-                      className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-[#E4E4E7] bg-white px-3.5 py-2 text-xs font-medium text-[#09090B] hover:border-[#09090B] whitespace-nowrap shrink-0"
+                      className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-[#DDD6CA] bg-white px-3.5 py-2 text-xs font-medium text-[#181512] hover:border-[#181512] whitespace-nowrap shrink-0"
                     >
                       <ShoppingBag className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                       <span>Shop</span>
@@ -1591,10 +1569,10 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
           <div className="space-y-3">
             <div className="flex items-center justify-between gap-2">
               <div>
-                <h3 className="text-sm font-semibold text-[#09090B]">
+                <h3 className="text-sm font-semibold text-[#181512]">
                   Verified Look Examples
                 </h3>
-                <p className="text-xs text-[#71717A]">
+                <p className="text-xs text-[#5C554E]">
                   Recent {activeCity} studio finishes with 1-tap booking
                 </p>
               </div>
@@ -1603,10 +1581,10 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
               {buildVerifiedLookExamples(savedTryOn.gender, locations, userLocation).map((look) => (
                 <article
                   key={look.id}
-                  className="snap-start shrink-0 w-[76%] sm:w-auto rounded-2xl border border-[#E4E4E7] bg-white overflow-hidden flex flex-col justify-between"
+                  className="snap-start shrink-0 w-[76%] sm:w-auto rounded-2xl border border-[#DDD6CA] bg-white overflow-hidden flex flex-col justify-between"
                 >
                   <div>
-                    <div className="aspect-[4/3] bg-[#F4F4F5] overflow-hidden">
+                    <div className="aspect-[4/3] bg-[#EAE5DC] overflow-hidden">
                       <img
                         src={look.image}
                         alt={`${look.styleName} at ${look.studioName}`}
@@ -1615,17 +1593,17 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
                       />
                     </div>
                     <div className="p-3.5 space-y-1">
-                      <p className="text-[11px] text-[#71717A] truncate">
+                      <p className="text-[11px] text-[#5C554E] truncate">
                         {look.district} · {look.faceShapeTag}
                       </p>
-                      <h4 className="text-sm font-semibold text-[#09090B] truncate">
+                      <h4 className="text-sm font-semibold text-[#181512] truncate">
                         {look.styleName}
                       </h4>
-                      <p className="text-xs text-[#52525B] truncate">{look.studioName}</p>
+                      <p className="text-xs text-[#5C554E] truncate">{look.studioName}</p>
                     </div>
                   </div>
-                  <div className="px-3.5 pb-3.5 pt-2 border-t border-[#F4F4F5] flex items-center justify-between gap-2">
-                    <span className="text-xs font-bold text-[#09090B] tabular-nums">
+                  <div className="px-3.5 pb-3.5 pt-2 border-t border-[#EAE5DC] flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-[#181512] tabular-nums">
                       {formatNaira(look.priceNgn)}
                     </span>
                     <button
@@ -1633,7 +1611,7 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
                       onClick={() =>
                         onBookStyleHere(look.shopId, look.serviceId, look.styleName)
                       }
-                      className="inline-flex min-h-[36px] items-center rounded-lg bg-[#09090B] px-3 py-1.5 text-[11px] font-medium text-white hover:bg-[#27272A] whitespace-nowrap"
+                      className="inline-flex min-h-[36px] items-center rounded-lg bg-[#181512] px-3 py-1.5 text-[11px] font-medium text-white hover:bg-[#27272A] whitespace-nowrap"
                     >
                       Book Look
                     </button>
@@ -1648,6 +1626,17 @@ export const TryOnStyleView: React.FC<TryOnStyleViewProps> = ({
       {/* 9:16 Barber Receipt Share Modal */}
       <BarberReceiptModal
         receipt={activeReceipt}
+        careKitProduct={
+          activeReceipt
+            ? matchCareKitForStyle(
+                activeReceipt.styleName,
+                gender === 'men' ? "Men's Fade & Beard Gear" : 'Edge & Hair Care',
+                products
+              )
+            : null
+        }
+        creatorRef={creatorRef}
+        onAddToCart={onAddToCart}
         onClose={() => setActiveReceipt(null)}
         onNotify={onNotify}
       />

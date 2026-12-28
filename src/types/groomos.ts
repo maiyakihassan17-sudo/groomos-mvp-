@@ -1,5 +1,9 @@
 export type Gender = 'women' | 'men';
 
+export type GroomingLane = 'masculine' | 'feminine' | 'unisex';
+
+export type SubjectPresentation = 'masculine' | 'feminine' | 'ambiguous';
+
 export type FaceShape = 'Oval' | 'Round' | 'Square' | 'Diamond' | 'Heart' | 'Oblong';
 
 export type HairGoal = 'Low Maintenance' | 'Sharp/Executive' | 'Protective/Long';
@@ -35,9 +39,18 @@ export interface StyleRecommendation {
 
 export interface FaceAnalysisResult {
   gender: Gender;
+  groomingLane?: GroomingLane;
+  subjectPresentation?: SubjectPresentation;
+  presentationConfidence?: number; // 0..1
+  facialHairDetected?: boolean;
   faceShape: FaceShape;
   hairGoal: HairGoal;
-  confidence?: number;
+  confidence?: number; // 0..100 integer display score
+  confidenceRatio?: number; // 0..1 normalized score
+  framingOk?: boolean;
+  lightingHint?: string;
+  savedToProfile?: boolean;
+  lastScannedAt?: string;
   source: 'gemini' | 'manual';
   proportionRuleSummary: string;
   hairlineGuidance: string;
@@ -55,9 +68,38 @@ export interface VisionRecommendedStyle {
 
 export interface VisionAnalysisResponse {
   faceShape: FaceShape;
-  confidence: number;
+  confidence: number; // 0..100 integer
+  confidenceRatio?: number; // 0..1 decimal
+  framingOk?: boolean;
+  lightingHint?: string;
+  retakePrompt?: string | null;
+  eligibleForAutoSave?: boolean;
+  savedToProfile?: boolean;
+  lastScannedAt?: string;
   proportionSummary: string;
   recommendedStyles: VisionRecommendedStyle[];
+}
+
+export type ScanErrorKind =
+  | 'rate_limited'
+  | 'quota_exceeded'
+  | 'invalid_image'
+  | 'low_confidence'
+  | 'framing_failed'
+  | 'timeout'
+  | 'unavailable'
+  | 'malformed_response'
+  | 'network'
+  | 'unknown';
+
+export interface GuestFaceShapeDraft {
+  faceShape: FaceShape;
+  confidenceRatio: number; // 0..1
+  confidencePct: number; // 0..100
+  source: 'gemini' | 'manual';
+  gender: Gender;
+  hairGoal: HairGoal;
+  lastScannedAt: string;
 }
 
 export interface SavedScanResult {
@@ -89,6 +131,9 @@ export interface StudioReview {
   beforeNote?: string;
   afterNote?: string;
   verifiedBooking: boolean;
+  verifiedVia?: 'booking' | 'gift';
+  bookingId?: string;
+  giftId?: string;
   createdAtIso: string;
 }
 
@@ -114,6 +159,15 @@ export interface ShopLocation {
   mapY: number; // percentage 0-100 on styled vector grid
   address: string;
   leadStylist: string;
+  phoneE164?: string;
+  whatsappE164?: string;
+  geoPointWkt?: string;
+  latestReviewSnippet?: {
+    authorName: string;
+    rating: number;
+    comment: string;
+    styleTag: string;
+  };
   services: ShopService[];
 }
 
@@ -424,6 +478,7 @@ export interface CustomerProfileRecord {
 
 export interface CustomerPreferencesRecord {
   hairContext: HairContext;
+  groomingLane?: GroomingLane;
   hairTexture?: string;
   budgetTier: BudgetTier;
   touchupIntervalDays: number | null;
@@ -434,6 +489,10 @@ export interface CustomerPreferencesRecord {
   locationConsentAt?: string;
   lat?: number;
   lng?: number;
+  faceShape?: FaceShape;
+  faceConfidence?: number; // 0..1 ratio
+  faceShapeSource?: 'gemini' | 'manual';
+  lastScannedAt?: string;
 }
 
 export interface CustomerOnboardingPayload {
@@ -443,6 +502,7 @@ export interface CustomerOnboardingPayload {
   email?: string;
   avatarUrl?: string;
   hairContext: HairContext;
+  groomingLane?: GroomingLane;
   hairTexture?: string;
   budgetTier: BudgetTier;
   touchupIntervalDays: number | null;
@@ -491,6 +551,7 @@ export interface SalonPartnerDraft {
   addressLandmark: string;
   lat: number;
   lng: number;
+  geoPointWkt?: string;
   openingHours: SalonOpeningHours;
   cancellationPolicy: string;
   payoutBankName?: string;

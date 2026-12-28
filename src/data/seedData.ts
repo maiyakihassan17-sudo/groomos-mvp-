@@ -559,7 +559,17 @@ export const EXPANSION_LOCATIONS: ShopLocation[] = [
 export const ALL_PILOT_LOCATIONS: ShopLocation[] = [
   ...ABUJA_LOCATIONS.map((s) => ({ ...s, city: s.city ?? ('Abuja' as const) })),
   ...EXPANSION_LOCATIONS,
-];
+].map((shop, idx) => {
+  const numSuffix = String(100000 + idx * 1371).slice(0, 6);
+  const defaultPhone = `+2348094${numSuffix}`;
+  return {
+    ...shop,
+    phoneE164: shop.phoneE164 ?? defaultPhone,
+    whatsappE164: shop.whatsappE164 ?? defaultPhone,
+    geoPointWkt:
+      shop.geoPointWkt ?? `POINT(${shop.lng.toFixed(6)} ${shop.lat.toFixed(6)})`,
+  };
+});
 
 export const INITIAL_STUDIO_REVIEWS: StudioReview[] = [
   {

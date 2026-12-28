@@ -267,10 +267,144 @@ export function buildBarberReceiptWhatsAppUrl(receipt: BarberReceiptPayload): st
   return `https://wa.me/?text=${encodeURIComponent(buildBarberReceiptShareText(receipt))}`;
 }
 
+export interface AskFriendVoteOption {
+  id: string;
+  name: string;
+  tier: CommitmentTier;
+  priceNgn?: number;
+}
+
+export interface AskFriendVotePayload {
+  faceShape: FaceShape;
+  source: 'gemini' | 'manual';
+  createdAtMs: number;
+  expiresAtMs: number;
+  options: AskFriendVoteOption[];
+}
+
+export const ASK_FRIEND_VOTE_TTL_MS = 24 * 60 * 60 * 1000;
+
+export function buildAskFriendVotePayload(
+  options: BonusStyleOption[],
+  faceShape: FaceShape,
+  source: 'gemini' | 'manual',
+  nowMs = Date.now()
+): AskFriendVotePayload {
+  return {
+    faceShape,
+    source,
+    createdAtMs: nowMs,
+    expiresAtMs: nowMs + ASK_FRIEND_VOTE_TTL_MS,
+    options: options.slice(0, 3).map((opt, idx) => ({
+      id: opt.id,
+      name: opt.name.slice(0, 60),
+      tier: assignCommitmentTier(idx, opt.isTarget),
+      priceNgn: opt.estimatedPriceNgn,
+    })),
+  };
+}
+
+function encodeBase64Url(str: string): string {
+  try {
+    const bytes = new TextEncoder().encode(str);
+    let binary = '';
+    for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+    return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  } catch {
+    return '';
+  }
+}
+
+function decodeBase64Url(token: string): string | null {
+  try {
+    const padded = token.replace(/-/g, '+').replace(/_/g, '/');
+    const padLen = (4 - (padded.length % 4)) % 4;
+    const binary = atob(padded + '='.repeat(padLen));
+    const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+    return new TextDecoder().decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+export function buildAskFriendVoteUrl(
+  options: BonusStyleOption[],
+  faceShape: FaceShape,
+  source: 'gemini' | 'manual',
+  baseUrl?: string,
+  nowMs = Date.now()
+): string {
+  const payload = buildAskFriendVotePayload(options, faceShape, source, nowMs);
+  const compact = JSON.stringify({
+    f: payload.faceShape,
+    s: payload.source === 'gemini' ? 'g' : 'm',
+    c: payload.createdAtMs,
+    e: payload.expiresAtMs,
+    o: payload.options.map((o) => [o.id, o.name, o.tier, o.priceNgn ?? 0]),
+  });
+  const token = encodeBase64Url(compact);
+  const origin =
+    baseUrl ??
+    (typeof window !== 'undefined' && window.location?.origin
+      ? `${window.location.origin}${window.location.pathname}`
+      : 'https://groomos.app/');
+  const sep = origin.includes('?') ? '&' : '?';
+  return token ? `${origin}${sep}vote=${token}` : origin;
+}
+
+export function parseAskFriendVoteToken(
+  token: string,
+  nowMs = Date.now()
+): { valid: boolean; expired: boolean; payload: AskFriendVotePayload | null } {
+  if (!token || token.length > 2048) {
+    return { valid: false, expired: false, payload: null };
+  }
+  const raw = decodeBase64Url(token);
+  if (!raw) return { valid: false, expired: false, payload: null };
+  try {
+    const parsed = JSON.parse(raw) as {
+      f?: FaceShape;
+      s?: string;
+      c?: number;
+      e?: number;
+      o?: Array<[string, string, CommitmentTier, number]>;
+    };
+    if (!parsed.f || typeof parsed.e !== 'number' || !Array.isArray(parsed.o) || parsed.o.length === 0) {
+      return { valid: false, expired: false, payload: null };
+    }
+    const payload: AskFriendVotePayload = {
+      faceShape: parsed.f,
+      source: parsed.s === 'g' ? 'gemini' : 'manual',
+      createdAtMs: typeof parsed.c === 'number' ? parsed.c : parsed.e - ASK_FRIEND_VOTE_TTL_MS,
+      expiresAtMs: parsed.e,
+      options: parsed.o.slice(0, 3).map((item) => ({
+        id: String(item[0] ?? ''),
+        name: String(item[1] ?? '').slice(0, 60),
+        tier: item[2] ?? 'Safe Upgrade',
+        priceNgn: Number(item[3]) > 0 ? Number(item[3]) : undefined,
+      })),
+    };
+    const expired = nowMs > payload.expiresAtMs;
+    return { valid: !expired, expired, payload };
+  } catch {
+    return { valid: false, expired: false, payload: null };
+  }
+}
+
+export function formatVoteTimeRemaining(expiresAtMs: number, nowMs = Date.now()): string {
+  const diff = expiresAtMs - nowMs;
+  if (diff <= 0) return 'Expired';
+  const hours = Math.floor(diff / 3_600_000);
+  const mins = Math.floor((diff % 3_600_000) / 60_000);
+  if (hours >= 1) return `${hours}h ${mins}m left`;
+  return `${Math.max(1, mins)}m left`;
+}
+
 export function buildAskFriendShareText(
   options: BonusStyleOption[],
   faceShape: FaceShape,
-  source: 'gemini' | 'manual'
+  source: 'gemini' | 'manual',
+  voteUrl?: string
 ): string {
   const sourceLabel = formatSourceBadgeLabel(source);
   const lines = options.slice(0, 3).map((opt, idx) => {
@@ -279,21 +413,22 @@ export function buildAskFriendShareText(
     return `${idx + 1}. [${tier}] ${opt.name}${price} — ${opt.whyItFits}`;
   });
   return [
-    `Help me pick my next Abuja look (${faceShape} face · ${sourceLabel})`,
+    `Help me pick my next look (${faceShape} face · ${sourceLabel})`,
     '',
     ...lines,
     '',
-    'Reply 1, 2, or 3 with your vote.',
+    voteUrl ? `Vote link (expires in 24h): ${voteUrl}` : 'Reply 1, 2, or 3 with your vote.',
   ].join('\n');
 }
 
 export function buildAskFriendWhatsAppUrl(
   options: BonusStyleOption[],
   faceShape: FaceShape,
-  source: 'gemini' | 'manual'
+  source: 'gemini' | 'manual',
+  voteUrl?: string
 ): string {
   return `https://wa.me/?text=${encodeURIComponent(
-    buildAskFriendShareText(options, faceShape, source)
+    buildAskFriendShareText(options, faceShape, source, voteUrl)
   )}`;
 }
 
@@ -313,7 +448,7 @@ export interface LocalVerifiedLookCard extends VerifiedLookExample {
 }
 
 export function buildVerifiedLookExamples(
-  gender: Gender,
+  genderOrLane: Gender | 'masculine' | 'feminine' | 'unisex',
   locations: ShopLocation[],
   userLocation?: UserLocationContext
 ): LocalVerifiedLookCard[] {
@@ -322,8 +457,19 @@ export function buildVerifiedLookExamples(
     : locations;
   const activeCity = userLocation ? resolveActiveCityName(userLocation) : 'Abuja';
 
-  const genderStudios = localPool.filter((s) => s.category === gender);
-  const effectiveStudios = genderStudios.length > 0 ? genderStudios : localPool;
+  const normalizedLane: 'masculine' | 'feminine' | 'unisex' =
+    genderOrLane === 'men' || genderOrLane === 'masculine'
+      ? 'masculine'
+      : genderOrLane === 'women' || genderOrLane === 'feminine'
+      ? 'feminine'
+      : 'unisex';
+
+  const effectiveStudios =
+    normalizedLane === 'unisex'
+      ? localPool
+      : localPool.filter((s) =>
+          normalizedLane === 'masculine' ? s.category === 'men' : s.category === 'women'
+        );
   if (effectiveStudios.length === 0) return [];
 
   const imageForService = (name: string, cat: Gender): string => {
@@ -398,6 +544,21 @@ export function buildVerifiedLookExamples(
     if (a.distanceKm !== b.distanceKm) return a.distanceKm - b.distanceKm;
     return b.rating - a.rating;
   });
+
+  if (normalizedLane === 'unisex') {
+    const categoryById = new Map(effectiveStudios.map((s) => [s.id, s.category]));
+    const menCards = cards.filter((c) => categoryById.get(c.shopId) === 'men');
+    const womenCards = cards.filter((c) => categoryById.get(c.shopId) === 'women');
+    if (menCards.length > 0 && womenCards.length > 0) {
+      const mixed: LocalVerifiedLookCard[] = [];
+      const maxLen = Math.max(menCards.length, womenCards.length);
+      for (let i = 0; i < maxLen && mixed.length < 6; i++) {
+        if (i < menCards.length) mixed.push(menCards[i]);
+        if (mixed.length < 6 && i < womenCards.length) mixed.push(womenCards[i]);
+      }
+      return mixed;
+    }
+  }
 
   return cards.slice(0, 6);
 }

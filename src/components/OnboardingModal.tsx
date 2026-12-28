@@ -17,6 +17,7 @@ import type {
   CustomerOnboardingPayload,
   CustomerPreferencesRecord,
   CustomerProfileRecord,
+  GroomingLane,
   HairContext,
   OnboardingTrack,
   SalonChair,
@@ -49,6 +50,13 @@ import {
   getOrCreateGuestId,
 } from '../utils/guestOnboarding';
 import { ServicesCatalogBuilder } from './ServicesCatalogBuilder';
+import { GroomingLaneToggle } from './GroomingLaneToggle';
+import { SalonPinPicker } from './SalonPinPicker';
+import { RouteErrorBoundary } from './RouteErrorBoundary';
+import {
+  laneToHairContext,
+  normalizeLaneValue,
+} from '../utils/groomingLane';
 
 const DAY_LABELS: Record<WeekDay, string> = {
   mon: 'Mon',
@@ -81,18 +89,24 @@ interface OnboardingModalProps {
     preferences: CustomerPreferencesRecord
   ) => void;
   onNotify: (message: string, tone?: 'emerald' | 'amber' | 'cobalt' | 'obsidian') => void;
+  googleMapsQuotaExceeded?: boolean;
 }
 
 function createInitialCustomerDraft(
   existing?: { profile: CustomerProfileRecord; preferences: CustomerPreferencesRecord } | null
 ): CustomerOnboardingPayload {
   if (existing) {
+    const lane: GroomingLane =
+      existing.preferences.groomingLane ??
+      normalizeLaneValue(existing.preferences.hairContext) ??
+      'unisex';
     return {
       fullName: existing.profile.fullName,
       displayHandle: existing.profile.displayHandle,
       phoneE164: existing.profile.phoneE164 || '',
       email: existing.profile.email || '',
-      hairContext: existing.preferences.hairContext,
+      hairContext: laneToHairContext(lane),
+      groomingLane: lane,
       hairTexture: existing.preferences.hairTexture || '4C Coily',
       budgetTier: existing.preferences.budgetTier,
       touchupIntervalDays: existing.preferences.touchupIntervalDays ?? 21,
@@ -109,7 +123,8 @@ function createInitialCustomerDraft(
     displayHandle: '',
     phoneE164: '',
     email: '',
-    hairContext: 'women',
+    hairContext: 'unisex',
+    groomingLane: 'unisex',
     hairTexture: '4C Coily',
     budgetTier: 'mid',
     touchupIntervalDays: 21,
@@ -167,6 +182,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
   onPartnerSaved,
   onAccountLinked,
   onNotify,
+  googleMapsQuotaExceeded = false,
 }) => {
   const [track, setTrack] = useState<OnboardingTrack>(initialTrack);
   const [customerStep, setCustomerStep] = useState<1 | 2 | 3>(1);
@@ -207,7 +223,13 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
       const savedCustomerRaw = localStorage.getItem(CUSTOMER_DRAFT_KEY);
       if (savedCustomerRaw) {
         const parsed = JSON.parse(savedCustomerRaw) as CustomerOnboardingPayload;
-        setCustomerDraft(parsed);
+        const lane: GroomingLane =
+          parsed.groomingLane ?? normalizeLaneValue(parsed.hairContext) ?? 'unisex';
+        setCustomerDraft({
+          ...parsed,
+          groomingLane: lane,
+          hairContext: laneToHairContext(lane),
+        });
         setHasSavedDraft(true);
       } else {
         setCustomerDraft(createInitialCustomerDraft(existingCustomer));
@@ -294,6 +316,10 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
           city: customerDraft.city || 'Abuja',
           district: customerDraft.district || 'Wuse II',
           hairContext: customerDraft.hairContext,
+          groomingLane:
+            customerDraft.groomingLane ??
+            normalizeLaneValue(customerDraft.hairContext) ??
+            'unisex',
           budgetTier: customerDraft.budgetTier,
           touchupIntervalDays: customerDraft.touchupIntervalDays,
           locationConsent: customerDraft.locationConsent,
@@ -483,8 +509,14 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
 
   const handleCustomerSubmit = async () => {
     setSubmitError('');
+    const resolvedLane: GroomingLane =
+      customerDraft.groomingLane ??
+      normalizeLaneValue(customerDraft.hairContext) ??
+      'unisex';
     const parsed = customerOnboardingSchema.safeParse({
       ...customerDraft,
+      groomingLane: resolvedLane,
+      hairContext: laneToHairContext(resolvedLane),
       phoneE164: customerDraft.phoneE164 || undefined,
       email: customerDraft.email || undefined,
       lat: customerDraft.locationConsent ? customerDraft.lat : undefined,
@@ -632,18 +664,18 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
       aria-labelledby="onboarding-modal-title"
       className="fixed inset-0 z-[60] flex items-end sm:items-center justify-center bg-black/50 sm:p-4 backdrop-blur-[2px]"
     >
-      <div className="flex max-h-[92vh] w-full max-w-2xl flex-col overflow-hidden rounded-t-3xl sm:rounded-2xl border border-[#E4E4E7] bg-white shadow-2xl">
+      <div className="flex max-h-[92vh] w-full max-w-2xl flex-col overflow-hidden rounded-t-3xl sm:rounded-2xl border border-[#DDD6CA] bg-white shadow-2xl">
         {/* Sticky Header */}
-        <div className="border-b border-[#E4E4E7] p-4 sm:p-5 space-y-3 shrink-0">
+        <div className="border-b border-[#DDD6CA] p-4 sm:p-5 space-y-3 shrink-0">
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0">
-              <p className="text-[11px] font-medium text-[#71717A] tabular-nums">
+              <p className="text-[11px] font-medium text-[#5C554E] tabular-nums">
                 Step {activeStep} of {totalSteps}
                 {hasSavedDraft ? ' · Draft autosaved' : ''}
               </p>
               <h2
                 id="onboarding-modal-title"
-                className="mt-0.5 text-lg sm:text-xl font-bold text-[#09090B]"
+                className="mt-0.5 text-lg sm:text-xl font-bold text-[#181512]"
               >
                 {track === 'customer' ? 'Complete Your Profile' : 'Studio Partner Setup'}
               </h2>
@@ -654,7 +686,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                 onClick={handleResetDraft}
                 aria-label="Reset onboarding draft"
                 title="Reset draft"
-                className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-[#E4E4E7] text-[#71717A] hover:text-[#09090B]"
+                className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-[#DDD6CA] text-[#5C554E] hover:text-[#181512]"
               >
                 <RotateCcw className="h-4 w-4" aria-hidden="true" />
               </button>
@@ -662,7 +694,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                 type="button"
                 onClick={onClose}
                 aria-label="Close onboarding"
-                className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-[#E4E4E7] text-[#71717A] hover:text-[#09090B]"
+                className="inline-flex h-10 w-10 items-center justify-center rounded-xl border border-[#DDD6CA] text-[#5C554E] hover:text-[#181512]"
               >
                 <X className="h-4 w-4" aria-hidden="true" />
               </button>
@@ -673,7 +705,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
           <div
             role="tablist"
             aria-label="Onboarding track"
-            className="grid grid-cols-2 rounded-xl border border-[#E4E4E7] bg-[#F4F4F5] p-1"
+            className="grid grid-cols-2 rounded-xl border border-[#DDD6CA] bg-[#EAE5DC] p-1"
           >
             <button
               type="button"
@@ -686,8 +718,8 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
               }}
               className={`inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
                 track === 'customer'
-                  ? 'bg-white text-[#09090B] shadow-sm'
-                  : 'text-[#71717A] hover:text-[#09090B]'
+                  ? 'bg-white text-[#181512] shadow-sm'
+                  : 'text-[#5C554E] hover:text-[#181512]'
               }`}
             >
               <User className="h-3.5 w-3.5" aria-hidden="true" />
@@ -704,8 +736,8 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
               }}
               className={`inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
                 track === 'salon_owner'
-                  ? 'bg-white text-[#09090B] shadow-sm'
-                  : 'text-[#71717A] hover:text-[#09090B]'
+                  ? 'bg-white text-[#181512] shadow-sm'
+                  : 'text-[#5C554E] hover:text-[#181512]'
               }`}
             >
               <Scissors className="h-3.5 w-3.5" aria-hidden="true" />
@@ -719,7 +751,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
               <div
                 key={idx}
                 className={`h-1 flex-1 rounded-full transition-colors ${
-                  idx < activeStep ? 'bg-[#09090B]' : 'bg-[#E4E4E7]'
+                  idx < activeStep ? 'bg-[#181512]' : 'bg-[#DDD6CA]'
                 }`}
               />
             ))}
@@ -731,7 +763,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
           {submitError && (
             <p
               role="alert"
-              className="rounded-xl border border-[#DC2626]/30 bg-[#DC2626]/5 px-3.5 py-2.5 text-xs font-medium text-[#DC2626]"
+              className="rounded-xl border border-[#A63A2B]/30 bg-[#A63A2B]/5 px-3.5 py-2.5 text-xs font-medium text-[#A63A2B]"
             >
               {submitError}
             </p>
@@ -740,13 +772,13 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
           {/* CUSTOMER TRACK */}
           {track === 'customer' && customerStep === 1 && (
             <div className="space-y-4">
-              <p className="text-xs text-[#71717A]">
+              <p className="text-xs text-[#5C554E]">
                 Under 60 seconds · Sync your grooming preferences across Scan, Map, and Book.
               </p>
 
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
-                  <label htmlFor="cust-name" className="block text-xs font-semibold text-[#09090B]">
+                  <label htmlFor="cust-name" className="block text-xs font-semibold text-[#181512]">
                     Full Name
                   </label>
                   <input
@@ -757,15 +789,15 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                       setCustomerDraft((prev) => ({ ...prev, fullName: e.target.value }))
                     }
                     placeholder="e.g. Amina Yusuf"
-                    className="mt-1 w-full min-h-[44px] rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] px-3.5 text-sm text-[#09090B] focus:border-[#09090B] focus:bg-white focus:outline-none"
+                    className="mt-1 w-full min-h-[44px] rounded-xl border border-[#DDD6CA] bg-[#F5F2EC] px-3.5 text-sm text-[#181512] focus:border-[#181512] focus:bg-white focus:outline-none"
                   />
                   {fieldErrors.fullName && (
-                    <p className="mt-1 text-xs text-[#DC2626]">{fieldErrors.fullName}</p>
+                    <p className="mt-1 text-xs text-[#A63A2B]">{fieldErrors.fullName}</p>
                   )}
                 </div>
 
                 <div>
-                  <label htmlFor="cust-handle" className="block text-xs font-semibold text-[#09090B]">
+                  <label htmlFor="cust-handle" className="block text-xs font-semibold text-[#181512]">
                     Display Handle
                   </label>
                   <input
@@ -779,17 +811,17 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                       }))
                     }
                     placeholder="amina_abuja"
-                    className="mt-1 w-full min-h-[44px] rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] px-3.5 text-sm text-[#09090B] focus:border-[#09090B] focus:bg-white focus:outline-none"
+                    className="mt-1 w-full min-h-[44px] rounded-xl border border-[#DDD6CA] bg-[#F5F2EC] px-3.5 text-sm text-[#181512] focus:border-[#181512] focus:bg-white focus:outline-none"
                   />
                   {fieldErrors.displayHandle && (
-                    <p className="mt-1 text-xs text-[#DC2626]">{fieldErrors.displayHandle}</p>
+                    <p className="mt-1 text-xs text-[#A63A2B]">{fieldErrors.displayHandle}</p>
                   )}
                 </div>
               </div>
 
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
-                  <label htmlFor="cust-phone" className="block text-xs font-semibold text-[#09090B]">
+                  <label htmlFor="cust-phone" className="block text-xs font-semibold text-[#181512]">
                     Phone (Nigeria / E.164)
                   </label>
                   <input
@@ -800,15 +832,15 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                       setCustomerDraft((prev) => ({ ...prev, phoneE164: e.target.value }))
                     }
                     placeholder="+2348031234567"
-                    className="mt-1 w-full min-h-[44px] rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] px-3.5 text-sm text-[#09090B] tabular-nums focus:border-[#09090B] focus:bg-white focus:outline-none"
+                    className="mt-1 w-full min-h-[44px] rounded-xl border border-[#DDD6CA] bg-[#F5F2EC] px-3.5 text-sm text-[#181512] tabular-nums focus:border-[#181512] focus:bg-white focus:outline-none"
                   />
                   {fieldErrors.phoneE164 && (
-                    <p className="mt-1 text-xs text-[#DC2626]">{fieldErrors.phoneE164}</p>
+                    <p className="mt-1 text-xs text-[#A63A2B]">{fieldErrors.phoneE164}</p>
                   )}
                 </div>
 
                 <div>
-                  <label htmlFor="cust-email" className="block text-xs font-semibold text-[#09090B]">
+                  <label htmlFor="cust-email" className="block text-xs font-semibold text-[#181512]">
                     Email (optional if phone set)
                   </label>
                   <input
@@ -819,21 +851,21 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                       setCustomerDraft((prev) => ({ ...prev, email: e.target.value }))
                     }
                     placeholder="amina@example.com"
-                    className="mt-1 w-full min-h-[44px] rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] px-3.5 text-sm text-[#09090B] focus:border-[#09090B] focus:bg-white focus:outline-none"
+                    className="mt-1 w-full min-h-[44px] rounded-xl border border-[#DDD6CA] bg-[#F5F2EC] px-3.5 text-sm text-[#181512] focus:border-[#181512] focus:bg-white focus:outline-none"
                   />
                   {fieldErrors.email && (
-                    <p className="mt-1 text-xs text-[#DC2626]">{fieldErrors.email}</p>
+                    <p className="mt-1 text-xs text-[#A63A2B]">{fieldErrors.email}</p>
                   )}
                 </div>
               </div>
 
               {/* Server-Backed Email/Phone OTP + Sandbox Guest Preview */}
-              <div className="rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] p-3.5 space-y-2.5">
+              <div className="rounded-xl border border-[#DDD6CA] bg-[#F5F2EC] p-3.5 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 text-xs text-[#09090B] font-medium">
+                  <div className="flex items-center gap-2 text-xs text-[#181512] font-medium">
                     <ShieldCheck
                       className={`h-4 w-4 shrink-0 ${
-                        otpVerified ? 'text-[#059669]' : 'text-[#52525B]'
+                        otpVerified ? 'text-[#1F6F50]' : 'text-[#5C554E]'
                       }`}
                       aria-hidden="true"
                     />
@@ -853,14 +885,14 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                 {!otpVerified && (
                   <>
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <div className="inline-flex rounded-lg border border-[#E4E4E7] bg-white p-0.5 text-[11px]">
+                      <div className="inline-flex rounded-lg border border-[#DDD6CA] bg-white p-0.5 text-[11px]">
                         <button
                           type="button"
                           onClick={() => setOtpChannel('phone')}
                           className={`rounded-md px-2.5 py-1 font-medium ${
                             otpChannel === 'phone'
-                              ? 'bg-[#09090B] text-white'
-                              : 'text-[#71717A]'
+                              ? 'bg-[#181512] text-white'
+                              : 'text-[#5C554E]'
                           }`}
                         >
                           Phone OTP
@@ -870,8 +902,8 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                           onClick={() => setOtpChannel('email')}
                           className={`rounded-md px-2.5 py-1 font-medium ${
                             otpChannel === 'email'
-                              ? 'bg-[#09090B] text-white'
-                              : 'text-[#71717A]'
+                              ? 'bg-[#181512] text-white'
+                              : 'text-[#5C554E]'
                           }`}
                         >
                           Email OTP
@@ -881,7 +913,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                         type="button"
                         disabled={otpBusy}
                         onClick={() => void handleRequestOtp()}
-                        className="inline-flex min-h-[34px] items-center rounded-lg border border-[#E4E4E7] bg-white px-3 text-xs font-medium text-[#09090B] hover:bg-[#F4F4F5] disabled:opacity-60 whitespace-nowrap"
+                        className="inline-flex min-h-[34px] items-center rounded-lg border border-[#DDD6CA] bg-white px-3 text-xs font-medium text-[#181512] hover:bg-[#EAE5DC] disabled:opacity-60 whitespace-nowrap"
                       >
                         {otpChallengeId ? 'Resend Code' : 'Send Code'}
                       </button>
@@ -889,7 +921,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                         type="button"
                         disabled={otpBusy}
                         onClick={() => void handleContinueGuestPreview()}
-                        className="inline-flex min-h-[34px] items-center rounded-lg px-2.5 text-xs font-medium text-[#52525B] underline underline-offset-2 hover:text-[#09090B] disabled:opacity-60 whitespace-nowrap"
+                        className="inline-flex min-h-[34px] items-center rounded-lg px-2.5 text-xs font-medium text-[#5C554E] underline underline-offset-2 hover:text-[#181512] disabled:opacity-60 whitespace-nowrap"
                       >
                         Guest Preview
                       </button>
@@ -907,13 +939,13 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                           }
                           placeholder={otpPreviewCode || '6-digit code'}
                           aria-label="6-digit verification code"
-                          className="w-28 min-h-[38px] rounded-lg border border-[#E4E4E7] bg-white px-2.5 text-center font-mono text-xs tabular-nums"
+                          className="w-28 min-h-[38px] rounded-lg border border-[#DDD6CA] bg-white px-2.5 text-center font-mono text-xs tabular-nums"
                         />
                         <button
                           type="button"
                           disabled={otpBusy || otpCode.length !== 6}
                           onClick={() => void handleVerifyOtp()}
-                          className="min-h-[38px] rounded-lg bg-[#09090B] px-3.5 text-xs font-semibold text-white disabled:opacity-50"
+                          className="min-h-[38px] rounded-lg bg-[#181512] px-3.5 text-xs font-semibold text-white disabled:opacity-50"
                         >
                           Verify
                         </button>
@@ -923,10 +955,10 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                 )}
 
                 {otpNotice && (
-                  <p className="text-[11px] text-[#52525B] leading-snug">{otpNotice}</p>
+                  <p className="text-[11px] text-[#5C554E] leading-snug">{otpNotice}</p>
                 )}
                 {mergeStatusNote && (
-                  <p className="rounded-lg border border-[#059669]/25 bg-[#059669]/5 px-2.5 py-1.5 text-[11px] font-medium text-[#059669]">
+                  <p className="rounded-lg border border-[#1F6F50]/25 bg-[#1F6F50]/5 px-2.5 py-1.5 text-[11px] font-medium text-[#1F6F50]">
                     {mergeStatusNote}
                   </p>
                 )}
@@ -939,7 +971,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
               {/* Location Picker + Explicit Consent GPS */}
               <div className="space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
-                  <label htmlFor="cust-district" className="text-xs font-semibold text-[#09090B]">
+                  <label htmlFor="cust-district" className="text-xs font-semibold text-[#181512]">
                     Abuja Area
                   </label>
                   <button
@@ -954,7 +986,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
 
                 {showGpsConsent && (
                   <div className="rounded-xl border border-[#2563EB]/30 bg-[#2563EB]/5 p-3 space-y-2 text-xs">
-                    <p className="text-[#09090B]">
+                    <p className="text-[#181512]">
                       Allow GroomOS to read your coordinates once to rank nearby studios? You can
                       always switch neighborhoods manually.
                     </p>
@@ -962,14 +994,14 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                       <button
                         type="button"
                         onClick={handleGrantGpsForCustomer}
-                        className="min-h-[36px] rounded-lg bg-[#09090B] px-3 text-xs font-medium text-white"
+                        className="min-h-[36px] rounded-lg bg-[#181512] px-3 text-xs font-medium text-white"
                       >
                         Allow GPS
                       </button>
                       <button
                         type="button"
                         onClick={() => setShowGpsConsent(false)}
-                        className="min-h-[36px] rounded-lg border border-[#E4E4E7] bg-white px-3 text-xs font-medium text-[#71717A]"
+                        className="min-h-[36px] rounded-lg border border-[#DDD6CA] bg-white px-3 text-xs font-medium text-[#5C554E]"
                       >
                         Keep Area
                       </button>
@@ -988,7 +1020,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                       district: e.target.value as ShopLocation['district'],
                     }));
                   }}
-                  className="w-full min-h-[44px] rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] px-3.5 text-sm text-[#09090B]"
+                  className="w-full min-h-[44px] rounded-xl border border-[#DDD6CA] bg-[#F5F2EC] px-3.5 text-sm text-[#181512]"
                 >
                   {CITY_HUBS.map((hub) => (
                     <optgroup key={hub.city} label={hub.city}>
@@ -1002,30 +1034,30 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                 </select>
               </div>
 
-              {/* Hair Context */}
+              {/* Grooming Lane Toggle */}
               <div>
-                <p className="text-xs font-semibold text-[#09090B] mb-2">Style Context</p>
-                <div className="grid grid-cols-3 gap-2">
-                  {(['women', 'men', 'unisex'] as HairContext[]).map((ctx) => (
-                    <button
-                      key={ctx}
-                      type="button"
-                      onClick={() => setCustomerDraft((prev) => ({ ...prev, hairContext: ctx }))}
-                      className={`min-h-[44px] rounded-xl border px-3 text-xs font-semibold capitalize transition-colors ${
-                        customerDraft.hairContext === ctx
-                          ? 'border-[#09090B] bg-[#09090B] text-white'
-                          : 'border-[#E4E4E7] bg-white text-[#09090B]'
-                      }`}
-                    >
-                      {ctx}
-                    </button>
-                  ))}
-                </div>
+                <p className="text-xs font-semibold text-[#181512] mb-1.5">Grooming Lane</p>
+                <GroomingLaneToggle
+                  value={
+                    customerDraft.groomingLane ??
+                    normalizeLaneValue(customerDraft.hairContext) ??
+                    'unisex'
+                  }
+                  onChange={(lane) =>
+                    setCustomerDraft((prev) => ({
+                      ...prev,
+                      groomingLane: lane,
+                      hairContext: laneToHairContext(lane),
+                    }))
+                  }
+                  ariaLabel="Onboarding grooming lane"
+                  showActiveHint
+                />
               </div>
 
               {/* Budget Tier */}
               <div>
-                <p className="text-xs font-semibold text-[#09090B] mb-2">Typical Budget</p>
+                <p className="text-xs font-semibold text-[#181512] mb-2">Typical Budget</p>
                 <div className="grid grid-cols-3 gap-2">
                   {(
                     [
@@ -1040,14 +1072,14 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                       onClick={() => setCustomerDraft((prev) => ({ ...prev, budgetTier: tier.id }))}
                       className={`min-h-[52px] rounded-xl border p-2 text-center transition-colors ${
                         customerDraft.budgetTier === tier.id
-                          ? 'border-[#09090B] bg-[#09090B] text-white'
-                          : 'border-[#E4E4E7] bg-white text-[#09090B]'
+                          ? 'border-[#181512] bg-[#181512] text-white'
+                          : 'border-[#DDD6CA] bg-white text-[#181512]'
                       }`}
                     >
                       <div className="text-xs font-semibold">{tier.label}</div>
                       <div
                         className={`text-[11px] tabular-nums ${
-                          customerDraft.budgetTier === tier.id ? 'text-white/75' : 'text-[#71717A]'
+                          customerDraft.budgetTier === tier.id ? 'text-white/75' : 'text-[#5C554E]'
                         }`}
                       >
                         {tier.hint}
@@ -1060,7 +1092,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
               {/* Texture & Touch-up Reminder Cadence */}
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
-                  <label htmlFor="cust-texture" className="block text-xs font-semibold text-[#09090B]">
+                  <label htmlFor="cust-texture" className="block text-xs font-semibold text-[#181512]">
                     Hair Texture
                   </label>
                   <select
@@ -1069,7 +1101,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                     onChange={(e) =>
                       setCustomerDraft((prev) => ({ ...prev, hairTexture: e.target.value }))
                     }
-                    className="mt-1 w-full min-h-[44px] rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] px-3 text-xs text-[#09090B]"
+                    className="mt-1 w-full min-h-[44px] rounded-xl border border-[#DDD6CA] bg-[#F5F2EC] px-3 text-xs text-[#181512]"
                   >
                     <option>4C Coily</option>
                     <option>4B Tight Curl</option>
@@ -1080,7 +1112,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                 </div>
 
                 <div>
-                  <label htmlFor="cust-cadence" className="block text-xs font-semibold text-[#09090B]">
+                  <label htmlFor="cust-cadence" className="block text-xs font-semibold text-[#181512]">
                     Touch-Up Reminder (Days)
                   </label>
                   <input
@@ -1098,7 +1130,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                         ),
                       }))
                     }
-                    className="mt-1 w-full min-h-[44px] rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] px-3 text-xs text-[#09090B] tabular-nums"
+                    className="mt-1 w-full min-h-[44px] rounded-xl border border-[#DDD6CA] bg-[#F5F2EC] px-3 text-xs text-[#181512] tabular-nums"
                   />
                 </div>
               </div>
@@ -1107,37 +1139,37 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
 
           {track === 'customer' && customerStep === 3 && (
             <div className="space-y-4">
-              <div className="rounded-2xl border border-[#E4E4E7] bg-[#FAFAFA] p-4 space-y-2.5 text-sm">
-                <p className="text-xs font-semibold text-[#059669]">Ready to sync</p>
-                <p className="text-base font-bold text-[#09090B]">
+              <div className="rounded-2xl border border-[#DDD6CA] bg-[#F5F2EC] p-4 space-y-2.5 text-sm">
+                <p className="text-xs font-semibold text-[#1F6F50]">Ready to sync</p>
+                <p className="text-base font-bold text-[#181512]">
                   {customerDraft.fullName || 'Your Name'} · @{customerDraft.displayHandle || 'handle'}
                 </p>
-                <dl className="grid grid-cols-2 gap-2.5 pt-2 border-t border-[#E4E4E7] text-xs">
+                <dl className="grid grid-cols-2 gap-2.5 pt-2 border-t border-[#DDD6CA] text-xs">
                   <div>
-                    <dt className="text-[#71717A]">District</dt>
-                    <dd className="font-semibold text-[#09090B]">{customerDraft.district}, Abuja</dd>
+                    <dt className="text-[#5C554E]">District</dt>
+                    <dd className="font-semibold text-[#181512]">{customerDraft.district}, Abuja</dd>
                   </div>
                   <div>
-                    <dt className="text-[#71717A]">Style Context</dt>
-                    <dd className="font-semibold text-[#09090B] capitalize">
+                    <dt className="text-[#5C554E]">Style Context</dt>
+                    <dd className="font-semibold text-[#181512] capitalize">
                       {customerDraft.hairContext}
                     </dd>
                   </div>
                   <div>
-                    <dt className="text-[#71717A]">Budget Tier</dt>
-                    <dd className="font-semibold text-[#09090B] capitalize">
+                    <dt className="text-[#5C554E]">Budget Tier</dt>
+                    <dd className="font-semibold text-[#181512] capitalize">
                       {customerDraft.budgetTier}
                     </dd>
                   </div>
                   <div>
-                    <dt className="text-[#71717A]">Touch-Up Cadence</dt>
-                    <dd className="font-semibold text-[#09090B] tabular-nums">
+                    <dt className="text-[#5C554E]">Touch-Up Cadence</dt>
+                    <dd className="font-semibold text-[#181512] tabular-nums">
                       Every {customerDraft.touchupIntervalDays ?? 21} days
                     </dd>
                   </div>
                 </dl>
               </div>
-              <p className="text-xs leading-relaxed text-[#71717A]">
+              <p className="text-xs leading-relaxed text-[#5C554E]">
                 Saving updates your default Scan filter, nearby studio area across Map, and name
                 inside Book.
               </p>
@@ -1148,7 +1180,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
           {track === 'salon_owner' && salonStep === 1 && (
             <div className="space-y-4">
               <div className="flex flex-wrap items-center gap-2 text-xs">
-                <span className="rounded-md bg-[#F4F4F5] px-2 py-1 font-semibold text-[#09090B]">
+                <span className="rounded-md bg-[#EAE5DC] px-2 py-1 font-semibold text-[#181512]">
                   {formatVerificationBadgeLabel(salonDraft.verificationStatus)}
                 </span>
                 <span className="rounded-md bg-[#D97706]/10 px-2 py-1 font-semibold text-[#B45309]">
@@ -1157,7 +1189,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
               </div>
 
               <div>
-                <label htmlFor="salon-name" className="block text-xs font-semibold text-[#09090B]">
+                <label htmlFor="salon-name" className="block text-xs font-semibold text-[#181512]">
                   Studio Name
                 </label>
                 <input
@@ -1168,16 +1200,16 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                     setSalonDraft((prev) => ({ ...prev, studioName: e.target.value }))
                   }
                   placeholder="e.g. Crowned by Zuri Studio"
-                  className="mt-1 w-full min-h-[44px] rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] px-3.5 text-sm text-[#09090B]"
+                  className="mt-1 w-full min-h-[44px] rounded-xl border border-[#DDD6CA] bg-[#F5F2EC] px-3.5 text-sm text-[#181512]"
                 />
                 {fieldErrors.studioName && (
-                  <p className="mt-1 text-xs text-[#DC2626]">{fieldErrors.studioName}</p>
+                  <p className="mt-1 text-xs text-[#A63A2B]">{fieldErrors.studioName}</p>
                 )}
               </div>
 
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
-                  <label htmlFor="salon-phone" className="block text-xs font-semibold text-[#09090B]">
+                  <label htmlFor="salon-phone" className="block text-xs font-semibold text-[#181512]">
                     Studio Phone
                   </label>
                   <input
@@ -1188,14 +1220,14 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                       setSalonDraft((prev) => ({ ...prev, contactPhoneE164: e.target.value }))
                     }
                     placeholder="+2348091234567"
-                    className="mt-1 w-full min-h-[44px] rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] px-3.5 text-sm text-[#09090B] tabular-nums"
+                    className="mt-1 w-full min-h-[44px] rounded-xl border border-[#DDD6CA] bg-[#F5F2EC] px-3.5 text-sm text-[#181512] tabular-nums"
                   />
                   {fieldErrors.contactPhoneE164 && (
-                    <p className="mt-1 text-xs text-[#DC2626]">{fieldErrors.contactPhoneE164}</p>
+                    <p className="mt-1 text-xs text-[#A63A2B]">{fieldErrors.contactPhoneE164}</p>
                   )}
                 </div>
                 <div>
-                  <label htmlFor="salon-wa" className="block text-xs font-semibold text-[#09090B]">
+                  <label htmlFor="salon-wa" className="block text-xs font-semibold text-[#181512]">
                     WhatsApp Booking Line
                   </label>
                   <input
@@ -1206,17 +1238,17 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                       setSalonDraft((prev) => ({ ...prev, whatsappPhoneE164: e.target.value }))
                     }
                     placeholder="+2348091234567"
-                    className="mt-1 w-full min-h-[44px] rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] px-3.5 text-sm text-[#09090B] tabular-nums"
+                    className="mt-1 w-full min-h-[44px] rounded-xl border border-[#DDD6CA] bg-[#F5F2EC] px-3.5 text-sm text-[#181512] tabular-nums"
                   />
                   {fieldErrors.whatsappPhoneE164 && (
-                    <p className="mt-1 text-xs text-[#DC2626]">{fieldErrors.whatsappPhoneE164}</p>
+                    <p className="mt-1 text-xs text-[#A63A2B]">{fieldErrors.whatsappPhoneE164}</p>
                   )}
                 </div>
               </div>
 
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
-                  <label htmlFor="salon-cac" className="block text-xs font-semibold text-[#09090B]">
+                  <label htmlFor="salon-cac" className="block text-xs font-semibold text-[#181512]">
                     RC / CAC Note (optional)
                   </label>
                   <input
@@ -1227,11 +1259,11 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                       setSalonDraft((prev) => ({ ...prev, cacNote: e.target.value }))
                     }
                     placeholder="e.g. BN-3948102"
-                    className="mt-1 w-full min-h-[44px] rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] px-3.5 text-sm text-[#09090B]"
+                    className="mt-1 w-full min-h-[44px] rounded-xl border border-[#DDD6CA] bg-[#F5F2EC] px-3.5 text-sm text-[#181512]"
                   />
                 </div>
                 <div>
-                  <p className="block text-xs font-semibold text-[#09090B] mb-1">Specialty</p>
+                  <p className="block text-xs font-semibold text-[#181512] mb-1">Specialty</p>
                   <div className="grid grid-cols-3 gap-1.5">
                     {(['women', 'men', 'unisex'] as HairContext[]).map((cat) => (
                       <button
@@ -1240,8 +1272,8 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                         onClick={() => setSalonDraft((prev) => ({ ...prev, category: cat }))}
                         className={`min-h-[44px] rounded-xl border text-xs font-semibold capitalize ${
                           salonDraft.category === cat
-                            ? 'border-[#09090B] bg-[#09090B] text-white'
-                            : 'border-[#E4E4E7] bg-white text-[#09090B]'
+                            ? 'border-[#181512] bg-[#181512] text-white'
+                            : 'border-[#DDD6CA] bg-white text-[#181512]'
                         }`}
                       >
                         {cat}
@@ -1255,9 +1287,32 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
 
           {track === 'salon_owner' && salonStep === 2 && (
             <div className="space-y-4">
+              <RouteErrorBoundary routeName="Studio Map Pin Picker">
+                <SalonPinPicker
+                  lat={salonDraft.lat}
+                  lng={salonDraft.lng}
+                  city={salonDraft.city}
+                  district={salonDraft.district}
+                  addressLandmark={salonDraft.addressLandmark}
+                  quotaExceeded={googleMapsQuotaExceeded}
+                  onChangePin={({ lat, lng, geoPointWkt, district }) =>
+                    setSalonDraft((prev) => ({
+                      ...prev,
+                      lat,
+                      lng,
+                      geoPointWkt,
+                      district: district ?? prev.district,
+                    }))
+                  }
+                  onChangeLandmark={(landmark) =>
+                    setSalonDraft((prev) => ({ ...prev, addressLandmark: landmark }))
+                  }
+                />
+              </RouteErrorBoundary>
+
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
-                  <label htmlFor="salon-district" className="block text-xs font-semibold text-[#09090B]">
+                  <label htmlFor="salon-district" className="block text-xs font-semibold text-[#181512]">
                     District
                   </label>
                   <select
@@ -1271,9 +1326,10 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                         district,
                         lat: coords.lat,
                         lng: coords.lng,
+                        geoPointWkt: `POINT(${coords.lng.toFixed(6)} ${coords.lat.toFixed(6)})`,
                       }));
                     }}
-                    className="mt-1 w-full min-h-[44px] rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] px-3 text-sm text-[#09090B]"
+                    className="mt-1 w-full min-h-[44px] rounded-xl border border-[#DDD6CA] bg-[#F5F2EC] px-3 text-sm text-[#181512]"
                   >
                     {ABUJA_DISTRICTS.map((d) => (
                       <option key={d} value={d}>
@@ -1284,7 +1340,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                 </div>
                 <div className="grid grid-cols-2 gap-2">
                   <div>
-                    <label htmlFor="salon-lat" className="block text-xs font-semibold text-[#09090B]">
+                    <label htmlFor="salon-lat" className="block text-xs font-semibold text-[#181512]">
                       Lat
                     </label>
                     <input
@@ -1293,13 +1349,20 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                       step="0.0001"
                       value={salonDraft.lat}
                       onChange={(e) =>
-                        setSalonDraft((prev) => ({ ...prev, lat: Number(e.target.value) }))
+                        setSalonDraft((prev) => {
+                          const nextLat = Number(e.target.value);
+                          return {
+                            ...prev,
+                            lat: nextLat,
+                            geoPointWkt: `POINT(${prev.lng.toFixed(6)} ${nextLat.toFixed(6)})`,
+                          };
+                        })
                       }
-                      className="mt-1 w-full min-h-[44px] rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] px-2.5 text-xs tabular-nums"
+                      className="mt-1 w-full min-h-[44px] rounded-xl border border-[#DDD6CA] bg-[#F5F2EC] px-2.5 text-xs tabular-nums"
                     />
                   </div>
                   <div>
-                    <label htmlFor="salon-lng" className="block text-xs font-semibold text-[#09090B]">
+                    <label htmlFor="salon-lng" className="block text-xs font-semibold text-[#181512]">
                       Lng
                     </label>
                     <input
@@ -1308,17 +1371,24 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                       step="0.0001"
                       value={salonDraft.lng}
                       onChange={(e) =>
-                        setSalonDraft((prev) => ({ ...prev, lng: Number(e.target.value) }))
+                        setSalonDraft((prev) => {
+                          const nextLng = Number(e.target.value);
+                          return {
+                            ...prev,
+                            lng: nextLng,
+                            geoPointWkt: `POINT(${nextLng.toFixed(6)} ${prev.lat.toFixed(6)})`,
+                          };
+                        })
                       }
-                      className="mt-1 w-full min-h-[44px] rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] px-2.5 text-xs tabular-nums"
+                      className="mt-1 w-full min-h-[44px] rounded-xl border border-[#DDD6CA] bg-[#F5F2EC] px-2.5 text-xs tabular-nums"
                     />
                   </div>
                 </div>
               </div>
-              {fieldErrors.lat && <p className="text-xs text-[#DC2626]">{fieldErrors.lat}</p>}
+              {fieldErrors.lat && <p className="text-xs text-[#A63A2B]">{fieldErrors.lat}</p>}
 
               <div>
-                <label htmlFor="salon-addr" className="block text-xs font-semibold text-[#09090B]">
+                <label htmlFor="salon-addr" className="block text-xs font-semibold text-[#181512]">
                   Street Address &amp; Landmark
                 </label>
                 <input
@@ -1329,35 +1399,35 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                     setSalonDraft((prev) => ({ ...prev, addressLandmark: e.target.value }))
                   }
                   placeholder="e.g. Plot 42 Aminu Kano Crescent, beside Banex"
-                  className="mt-1 w-full min-h-[44px] rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] px-3.5 text-sm text-[#09090B]"
+                  className="mt-1 w-full min-h-[44px] rounded-xl border border-[#DDD6CA] bg-[#F5F2EC] px-3.5 text-sm text-[#181512]"
                 />
                 {fieldErrors.addressLandmark && (
-                  <p className="mt-1 text-xs text-[#DC2626]">{fieldErrors.addressLandmark}</p>
+                  <p className="mt-1 text-xs text-[#A63A2B]">{fieldErrors.addressLandmark}</p>
                 )}
               </div>
 
               {/* Chairs / Stations */}
-              <div className="rounded-xl border border-[#E4E4E7] p-3.5 space-y-2.5">
+              <div className="rounded-xl border border-[#DDD6CA] p-3.5 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
-                  <p className="text-xs font-semibold text-[#09090B]">
+                  <p className="text-xs font-semibold text-[#181512]">
                     Chairs &amp; Stations ({activeChairsCount} active)
                   </p>
-                  <span className="text-[11px] text-[#71717A]">Min 1 required</span>
+                  <span className="text-[11px] text-[#5C554E]">Min 1 required</span>
                 </div>
                 {fieldErrors.chairs && (
-                  <p className="text-xs text-[#DC2626]">{fieldErrors.chairs}</p>
+                  <p className="text-xs text-[#A63A2B]">{fieldErrors.chairs}</p>
                 )}
 
                 <div className="space-y-1.5">
                   {salonDraft.chairs.map((c) => (
                     <div
                       key={c.id}
-                      className="flex items-center justify-between gap-2 rounded-lg bg-[#FAFAFA] px-3 py-2 text-xs"
+                      className="flex items-center justify-between gap-2 rounded-lg bg-[#F5F2EC] px-3 py-2 text-xs"
                     >
                       <div className="min-w-0 truncate">
-                        <span className="font-semibold text-[#09090B]">{c.label}</span>
+                        <span className="font-semibold text-[#181512]">{c.label}</span>
                         {c.stylistName ? (
-                          <span className="text-[#71717A]"> · {c.stylistName}</span>
+                          <span className="text-[#5C554E]"> · {c.stylistName}</span>
                         ) : null}
                       </div>
                       <div className="flex items-center gap-1.5 shrink-0">
@@ -1373,8 +1443,8 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                           }
                           className={`rounded-md px-2 py-1 text-[11px] font-medium ${
                             c.isActive
-                              ? 'bg-[#059669]/10 text-[#059669]'
-                              : 'bg-[#E4E4E7] text-[#71717A]'
+                              ? 'bg-[#1F6F50]/10 text-[#1F6F50]'
+                              : 'bg-[#DDD6CA] text-[#5C554E]'
                           }`}
                         >
                           {c.isActive ? 'Active' : 'Paused'}
@@ -1388,7 +1458,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                             }))
                           }
                           aria-label={`Remove ${c.label}`}
-                          className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[#71717A] hover:text-[#DC2626]"
+                          className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[#5C554E] hover:text-[#A63A2B]"
                         >
                           <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                         </button>
@@ -1404,7 +1474,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                     onChange={(e) => setNewChairLabel(e.target.value)}
                     placeholder="Chair 2"
                     aria-label="New chair label"
-                    className="sm:col-span-2 min-h-[38px] rounded-lg border border-[#E4E4E7] bg-white px-2.5 text-xs"
+                    className="sm:col-span-2 min-h-[38px] rounded-lg border border-[#DDD6CA] bg-white px-2.5 text-xs"
                   />
                   <input
                     type="text"
@@ -1412,12 +1482,12 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                     onChange={(e) => setNewChairStylist(e.target.value)}
                     placeholder="Stylist name"
                     aria-label="New chair stylist name"
-                    className="sm:col-span-2 min-h-[38px] rounded-lg border border-[#E4E4E7] bg-white px-2.5 text-xs"
+                    className="sm:col-span-2 min-h-[38px] rounded-lg border border-[#DDD6CA] bg-white px-2.5 text-xs"
                   />
                   <button
                     type="button"
                     onClick={handleAddChair}
-                    className="inline-flex min-h-[38px] items-center justify-center gap-1 rounded-lg bg-[#09090B] px-3 text-xs font-medium text-white"
+                    className="inline-flex min-h-[38px] items-center justify-center gap-1 rounded-lg bg-[#181512] px-3 text-xs font-medium text-white"
                   >
                     <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                     Add
@@ -1426,15 +1496,15 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
               </div>
 
               {/* Compact Opening Hours */}
-              <div className="rounded-xl border border-[#E4E4E7] p-3.5 space-y-2">
-                <p className="text-xs font-semibold text-[#09090B]">Opening Hours</p>
+              <div className="rounded-xl border border-[#DDD6CA] p-3.5 space-y-2">
+                <p className="text-xs font-semibold text-[#181512]">Opening Hours</p>
                 <div className="space-y-1.5">
                   {WEEK_DAYS.map((day) => {
                     const entry = salonDraft.openingHours[day];
                     return (
                       <div key={day} className="flex items-center justify-between gap-2 text-xs">
-                        <span className="w-9 font-medium text-[#09090B]">{DAY_LABELS[day]}</span>
-                        <label className="inline-flex items-center gap-1 text-[11px] text-[#71717A] shrink-0">
+                        <span className="w-9 font-medium text-[#181512]">{DAY_LABELS[day]}</span>
+                        <label className="inline-flex items-center gap-1 text-[11px] text-[#5C554E] shrink-0">
                           <input
                             type="checkbox"
                             checked={!entry.closed}
@@ -1447,12 +1517,12 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                                 },
                               }))
                             }
-                            className="accent-[#09090B]"
+                            className="accent-[#181512]"
                           />
                           Open
                         </label>
                         {entry.closed ? (
-                          <span className="flex-1 text-right text-[11px] text-[#71717A]">Closed</span>
+                          <span className="flex-1 text-right text-[11px] text-[#5C554E]">Closed</span>
                         ) : (
                           <div className="flex items-center gap-1 tabular-nums">
                             <input
@@ -1468,9 +1538,9 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                                   },
                                 }))
                               }
-                              className="rounded-md border border-[#E4E4E7] bg-[#FAFAFA] px-1.5 py-1 text-[11px]"
+                              className="rounded-md border border-[#DDD6CA] bg-[#F5F2EC] px-1.5 py-1 text-[11px]"
                             />
-                            <span className="text-[#71717A]">–</span>
+                            <span className="text-[#5C554E]">–</span>
                             <input
                               type="time"
                               aria-label={`${DAY_LABELS[day]} close`}
@@ -1484,7 +1554,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                                   },
                                 }))
                               }
-                              className="rounded-md border border-[#E4E4E7] bg-[#FAFAFA] px-1.5 py-1 text-[11px]"
+                              className="rounded-md border border-[#DDD6CA] bg-[#F5F2EC] px-1.5 py-1 text-[11px]"
                             />
                           </div>
                         )}
@@ -1511,19 +1581,19 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
           {track === 'salon_owner' && salonStep === 4 && (
             <div className="space-y-4">
               {/* Summary Status Card */}
-              <div className="rounded-2xl border border-[#E4E4E7] bg-[#FAFAFA] p-4 space-y-3">
+              <div className="rounded-2xl border border-[#DDD6CA] bg-[#F5F2EC] p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
-                    <h3 className="text-base font-bold text-[#09090B]">
+                    <h3 className="text-base font-bold text-[#181512]">
                       {salonDraft.studioName || 'Unnamed Studio'}
                     </h3>
-                    <p className="text-xs text-[#71717A]">
+                    <p className="text-xs text-[#5C554E]">
                       {salonDraft.district}, Abuja · {activeChairsCount} active chair(s) ·{' '}
                       {activeServicesCount} active service(s)
                     </p>
                   </div>
                   <div className="flex flex-wrap gap-1.5">
-                    <span className="rounded-md bg-white border border-[#E4E4E7] px-2 py-1 text-[11px] font-semibold text-[#09090B]">
+                    <span className="rounded-md bg-white border border-[#DDD6CA] px-2 py-1 text-[11px] font-semibold text-[#181512]">
                       {formatVerificationBadgeLabel(salonDraft.verificationStatus)}
                     </span>
                     <span className="rounded-md bg-[#D97706]/10 px-2 py-1 text-[11px] font-semibold text-[#B45309]">
@@ -1533,9 +1603,9 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                 </div>
 
                 {activeServicesCount > 0 && (
-                  <p className="text-xs text-[#71717A] tabular-nums">
+                  <p className="text-xs text-[#5C554E] tabular-nums">
                     Starting price:{' '}
-                    <span className="font-semibold text-[#09090B]">
+                    <span className="font-semibold text-[#181512]">
                       {formatNaira(
                         Math.min(
                           ...salonDraft.services
@@ -1551,7 +1621,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
               {/* Settlement Placeholder */}
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
-                  <label htmlFor="salon-bank" className="block text-xs font-semibold text-[#09090B]">
+                  <label htmlFor="salon-bank" className="block text-xs font-semibold text-[#181512]">
                     Settlement Bank
                   </label>
                   <input
@@ -1562,11 +1632,11 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                       setSalonDraft((prev) => ({ ...prev, payoutBankName: e.target.value }))
                     }
                     placeholder="Moniepoint MFB"
-                    className="mt-1 w-full min-h-[44px] rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] px-3.5 text-sm text-[#09090B]"
+                    className="mt-1 w-full min-h-[44px] rounded-xl border border-[#DDD6CA] bg-[#F5F2EC] px-3.5 text-sm text-[#181512]"
                   />
                 </div>
                 <div>
-                  <label htmlFor="salon-last4" className="block text-xs font-semibold text-[#09090B]">
+                  <label htmlFor="salon-last4" className="block text-xs font-semibold text-[#181512]">
                     Account Last 4 Digits
                   </label>
                   <input
@@ -1582,13 +1652,13 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                       }))
                     }
                     placeholder="8830"
-                    className="mt-1 w-full min-h-[44px] rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] px-3.5 text-sm font-mono tabular-nums text-[#09090B]"
+                    className="mt-1 w-full min-h-[44px] rounded-xl border border-[#DDD6CA] bg-[#F5F2EC] px-3.5 text-sm font-mono tabular-nums text-[#181512]"
                   />
                 </div>
               </div>
 
               <div>
-                <label htmlFor="salon-policy" className="block text-xs font-semibold text-[#09090B]">
+                <label htmlFor="salon-policy" className="block text-xs font-semibold text-[#181512]">
                   Cancellation &amp; No-Show Policy
                 </label>
                 <textarea
@@ -1598,12 +1668,12 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                   onChange={(e) =>
                     setSalonDraft((prev) => ({ ...prev, cancellationPolicy: e.target.value }))
                   }
-                  className="mt-1 w-full rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] p-3 text-xs leading-relaxed text-[#09090B]"
+                  className="mt-1 w-full rounded-xl border border-[#DDD6CA] bg-[#F5F2EC] p-3 text-xs leading-relaxed text-[#181512]"
                 />
               </div>
 
-              <div className="rounded-xl border border-[#E4E4E7] p-3 flex items-start gap-2.5 text-xs text-[#71717A]">
-                <ShieldCheck className="h-4 w-4 text-[#059669] shrink-0 mt-0.5" aria-hidden="true" />
+              <div className="rounded-xl border border-[#DDD6CA] p-3 flex items-start gap-2.5 text-xs text-[#5C554E]">
+                <ShieldCheck className="h-4 w-4 text-[#1F6F50] shrink-0 mt-0.5" aria-hidden="true" />
                 <span>
                   New studios publish as <strong>Pending Review</strong> first. Verified status is
                   enabled only after GroomOS confirms your address and payout details. No API keys
@@ -1615,7 +1685,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
         </div>
 
         {/* Sticky Footer Actions */}
-        <div className="border-t border-[#E4E4E7] bg-white p-4 pb-[calc(1rem+env(safe-area-inset-bottom))] sm:pb-4 flex flex-wrap items-center justify-between gap-2 shrink-0">
+        <div className="border-t border-[#DDD6CA] bg-white p-4 pb-[calc(1rem+env(safe-area-inset-bottom))] sm:pb-4 flex flex-wrap items-center justify-between gap-2 shrink-0">
           <button
             type="button"
             onClick={() => {
@@ -1627,7 +1697,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                 else onClose();
               }
             }}
-            className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[#E4E4E7] bg-white px-4 text-xs font-semibold text-[#09090B] hover:bg-[#F4F4F5]"
+            className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-[#DDD6CA] bg-white px-4 text-xs font-semibold text-[#181512] hover:bg-[#EAE5DC]"
           >
             <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
             <span>{activeStep === 1 ? 'Cancel' : 'Back'}</span>
@@ -1638,7 +1708,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
               <button
                 type="button"
                 onClick={() => setCustomerStep((s) => (s + 1) as 1 | 2 | 3)}
-                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-[#09090B] px-5 text-xs font-semibold text-white hover:bg-[#27272A]"
+                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-[#181512] px-5 text-xs font-semibold text-white hover:bg-[#27272A]"
               >
                 <span>Continue</span>
                 <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1648,7 +1718,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                 type="button"
                 disabled={isSubmitting}
                 onClick={handleCustomerSubmit}
-                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-[#059669] px-5 text-xs font-semibold text-white hover:bg-[#047857] disabled:opacity-60"
+                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-[#1F6F50] px-5 text-xs font-semibold text-white hover:bg-[#047857] disabled:opacity-60"
               >
                 <Check className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>{isSubmitting ? 'Saving…' : 'Finish & Sync'}</span>
@@ -1658,7 +1728,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
             <button
               type="button"
               onClick={() => setSalonStep((s) => (s + 1) as 1 | 2 | 3 | 4)}
-              className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-[#09090B] px-5 text-xs font-semibold text-white hover:bg-[#27272A]"
+              className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-[#181512] px-5 text-xs font-semibold text-white hover:bg-[#27272A]"
             >
               <span>Continue</span>
               <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1669,7 +1739,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                 type="button"
                 disabled={isSubmitting}
                 onClick={() => void handleSalonSubmit('draft')}
-                className="inline-flex min-h-[44px] items-center rounded-xl border border-[#E4E4E7] bg-white px-4 text-xs font-semibold text-[#09090B] hover:bg-[#F4F4F5] disabled:opacity-60"
+                className="inline-flex min-h-[44px] items-center rounded-xl border border-[#DDD6CA] bg-white px-4 text-xs font-semibold text-[#181512] hover:bg-[#EAE5DC] disabled:opacity-60"
               >
                 Save Draft
               </button>
@@ -1677,7 +1747,7 @@ export const OnboardingModal: React.FC<OnboardingModalProps> = ({
                 type="button"
                 disabled={isSubmitting}
                 onClick={() => void handleSalonSubmit('pending_review')}
-                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-[#059669] px-4 text-xs font-semibold text-white hover:bg-[#047857] disabled:opacity-60 whitespace-nowrap"
+                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl bg-[#1F6F50] px-4 text-xs font-semibold text-white hover:bg-[#047857] disabled:opacity-60 whitespace-nowrap"
               >
                 <Check className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>{isSubmitting ? 'Submitting…' : 'Submit for Review'}</span>

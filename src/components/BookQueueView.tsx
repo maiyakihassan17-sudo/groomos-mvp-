@@ -8,6 +8,7 @@ import {
   ChevronUp,
   Clock,
   Copy,
+  Gift,
   Loader2,
   MessageCircle,
   Plus,
@@ -44,6 +45,13 @@ import {
 } from '../utils/formatters';
 import { apiFetch, createIdempotencyKey } from '../utils/apiClient';
 import { trackEvent } from '../utils/telemetry';
+import {
+  calculateBookingAttributionSplit,
+  formatNgnFromKobo,
+  type BookingAttributionSource,
+} from '../utils/monetizationAndTiming';
+import { GiftBookModal } from './GiftBookModal';
+import { GlowUpTimingPill } from './GlowUpTimingPill';
 
 interface BookQueueViewProps {
   locations: ShopLocation[];
@@ -66,6 +74,7 @@ interface BookQueueViewProps {
   partnerChairs?: SalonChair[];
   paymentMode?: PaymentMode;
   onOpenReviews?: (shop: ShopLocation) => void;
+  creatorRef?: string | null;
 }
 
 const VIRTUAL_ACCOUNT_NO = '8094128830';
@@ -123,7 +132,11 @@ export const BookQueueView: React.FC<BookQueueViewProps> = ({
   partnerChairs = [],
   paymentMode = 'sandbox',
   onOpenReviews,
+  creatorRef = null,
 }) => {
+  const [attributionSource, setAttributionSource] =
+    useState<BookingAttributionSource>('marketplace_discovery');
+  const [giftModalOpen, setGiftModalOpen] = useState(false);
   const shop = locations.find((s) => s.id === selectedShopId) ?? locations[0];
   const [selectedServiceId, setSelectedServiceId] = useState<string>(
     preselectedServiceId && shop.services.some((s) => s.id === preselectedServiceId)
@@ -254,6 +267,8 @@ export const BookQueueView: React.FC<BookQueueViewProps> = ({
             addOnIds: selectedAddOnIds,
             customerName: trimmed,
             expectedSlotVersion,
+            attributionSource,
+            creatorRef: creatorRef || undefined,
           }),
         },
         attemptKeyRef.current
@@ -821,6 +836,61 @@ export const BookQueueView: React.FC<BookQueueViewProps> = ({
               </div>
             )}
 
+            {/* Unbundled Attribution Fee Disclosure */}
+            <div className="rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] p-3 space-y-2">
+              <div className="grid grid-cols-2 gap-1.5" role="radiogroup" aria-label="Booking source">
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={attributionSource === 'direct_link'}
+                  onClick={() => setAttributionSource('direct_link')}
+                  className={`min-h-[38px] rounded-lg px-2 py-1.5 text-[11px] font-semibold transition-colors ${
+                    attributionSource === 'direct_link'
+                      ? 'bg-[#09090B] text-white'
+                      : 'bg-white border border-[#E4E4E7] text-[#52525B]'
+                  }`}
+                >
+                  Direct Link · 0%
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={attributionSource === 'marketplace_discovery'}
+                  onClick={() => setAttributionSource('marketplace_discovery')}
+                  className={`min-h-[38px] rounded-lg px-2 py-1.5 text-[11px] font-semibold transition-colors ${
+                    attributionSource === 'marketplace_discovery'
+                      ? 'bg-[#09090B] text-white'
+                      : 'bg-white border border-[#E4E4E7] text-[#52525B]'
+                  }`}
+                >
+                  Discovery · 5%
+                </button>
+              </div>
+              {(() => {
+                const split = calculateBookingAttributionSplit(
+                  totals.totalNgn * 100,
+                  attributionSource
+                );
+                return (
+                  <p className="text-[11px] leading-relaxed text-[#52525B] tabular-nums">
+                    {split.disclosure}
+                    {split.platformFeeKobo > 0 && (
+                      <span className="font-semibold text-[#09090B]">
+                        {' '}
+                        (+{formatNgnFromKobo(split.platformFeeKobo)})
+                      </span>
+                    )}
+                  </p>
+                );
+              })()}
+            </div>
+
+            <GlowUpTimingPill
+              city={shop.city ?? 'Abuja'}
+              gender={shop.category === 'men' ? 'men' : 'women'}
+              compact
+            />
+
             <button
               type="button"
               disabled={isSubmitting}
@@ -834,8 +904,25 @@ export const BookQueueView: React.FC<BookQueueViewProps> = ({
                   Verifying Transfer…
                 </>
               ) : (
-                <>Confirm Transfer ({formatNaira(totals.depositDueTodayNgn)})</>
+                <>
+                  Confirm Transfer (
+                  {formatNgnFromKobo(
+                    totals.depositDueTodayNgn * 100 +
+                      calculateBookingAttributionSplit(totals.totalNgn * 100, attributionSource)
+                        .platformFeeKobo
+                  )}
+                  )
+                </>
               )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setGiftModalOpen(true)}
+              className="w-full min-h-[44px] inline-flex items-center justify-center gap-1.5 rounded-xl border border-[#E4E4E7] bg-white px-4 py-2.5 text-xs font-semibold text-[#09090B] hover:border-[#09090B] transition-colors"
+            >
+              <Gift className="h-3.5 w-3.5 text-[#059669]" aria-hidden="true" />
+              <span>Gift / Diaspora Book Deposit</span>
             </button>
 
             <p className="text-[11px] leading-relaxed text-[#71717A] text-center">
@@ -844,6 +931,16 @@ export const BookQueueView: React.FC<BookQueueViewProps> = ({
           </div>
         </div>
       )}
+
+      <GiftBookModal
+        open={giftModalOpen}
+        shop={shop}
+        service={activeService}
+        paymentMode={paymentMode}
+        defaultSenderName={customerProfile?.fullName ?? ''}
+        onClose={() => setGiftModalOpen(false)}
+        onNotify={onNotify}
+      />
 
       {/* Saved Confirmed Tickets History */}
       {bookings.length > 0 && (

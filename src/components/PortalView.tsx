@@ -11,6 +11,7 @@ import {
   Loader2,
   LogOut,
   Megaphone,
+  Moon,
   Pause,
   Play,
   Plus,
@@ -18,6 +19,7 @@ import {
   ScanFace,
   Scissors,
   ShieldCheck,
+  Sun,
   Trash2,
   User,
   X,
@@ -31,6 +33,7 @@ import {
   CustomerPreferencesRecord,
   CustomerProfileRecord,
   Gender,
+  GroomingLane,
   OnboardingStatus,
   OnboardingTrack,
   ProfileRole,
@@ -48,6 +51,15 @@ import {
   formatPayoutBadgeLabel,
   formatVerificationBadgeLabel,
 } from '../utils/validationSchemas';
+import {
+  CREDIT_PACKS,
+  SALON_SAAS_TIERS,
+  type CreditPackId,
+  type SalonSaasTierId,
+} from '../utils/monetizationAndTiming';
+import { GlowUpTimingPill } from './GlowUpTimingPill';
+import { GroomingLaneToggle } from './GroomingLaneToggle';
+import { readJsonSafely } from '../utils/apiClient';
 
 interface PortalViewProps {
   offlineMode: boolean;
@@ -82,7 +94,9 @@ interface PortalViewProps {
   customerPreferences?: CustomerPreferencesRecord | null;
   partnerDraft?: SalonPartnerDraft | null;
   onboardingStatus?: OnboardingStatus;
+  groomingLane?: GroomingLane;
   onOpenOnboarding?: (track: OnboardingTrack) => void;
+  onChangeGroomingLane?: (lane: GroomingLane) => void;
   onSignOut?: () => void;
   onPartnerStatusChanged?: (partner: SalonPartnerDraft) => void;
   onNotify?: (message: string, tone?: 'emerald' | 'amber' | 'cobalt' | 'obsidian') => void;
@@ -121,13 +135,16 @@ export const PortalView: React.FC<PortalViewProps> = ({
   customerPreferences,
   partnerDraft,
   onboardingStatus = 'unset',
+  groomingLane,
   onOpenOnboarding,
+  onChangeGroomingLane,
   onSignOut,
   onPartnerStatusChanged,
   onNotify,
 }) => {
   const [role, setRole] = useState<ProfileRole>('consumer');
   const [internalSubTab, setInternalSubTab] = useState<'salon' | 'ads' | 'admin'>('salon');
+  const [lowGlareMode, setLowGlareMode] = useState(true);
   const subTab = controlledSubTab ?? internalSubTab;
   const setSubTab = onChangeSubTab ?? setInternalSubTab;
 
@@ -163,6 +180,51 @@ export const PortalView: React.FC<PortalViewProps> = ({
       });
     } finally {
       setOpsLoading(false);
+    }
+  };
+
+  const [creditBalance, setCreditBalance] = useState<number>(2);
+  const [buyingPackId, setBuyingPackId] = useState<CreditPackId | null>(null);
+  const [selectedTierId, setSelectedTierId] = useState<SalonSaasTierId>('growth');
+
+  const loadCreditBalance = React.useCallback(async () => {
+    try {
+      const res = await apiFetch('/api/credits');
+      const parsed = await readJsonSafely<{ balance?: number }>(res);
+      if (parsed.ok && typeof parsed.data?.balance === 'number') {
+        setCreditBalance(parsed.data.balance);
+      }
+    } catch {
+      // Quietly keep default preview balance when offline
+    }
+  }, []);
+
+  React.useEffect(() => {
+    void loadCreditBalance();
+  }, [loadCreditBalance]);
+
+  const handlePurchasePack = async (packId: CreditPackId) => {
+    setBuyingPackId(packId);
+    try {
+      const res = await apiFetch('/api/credits/purchase', {
+        method: 'POST',
+        body: JSON.stringify({ packId }),
+      });
+      const parsed = await readJsonSafely<{ balance?: number; pack?: { label: string; credits: number } }>(
+        res,
+        'Could not add credits right now.'
+      );
+      if (parsed.ok && typeof parsed.data?.balance === 'number') {
+        setCreditBalance(parsed.data.balance);
+        onNotify?.(
+          `Added ${parsed.data.pack?.credits ?? ''} Lookbook credits (Sandbox)`.trim(),
+          'emerald'
+        );
+      } else {
+        onNotify?.(parsed.errorMessage ?? 'Could not add credits right now.', 'amber');
+      }
+    } finally {
+      setBuyingPackId(null);
     }
   };
 
@@ -413,8 +475,14 @@ export const PortalView: React.FC<PortalViewProps> = ({
                   </h2>
                   <p className="text-xs text-[#71717A] tabular-nums">
                     {customerPreferences?.district ?? 'Wuse II'}, Abuja ·{' '}
-                    {customerPreferences?.hairContext ?? 'women'} ·{' '}
-                    {customerPreferences?.budgetTier ?? 'mid'} budget · Touch-up every{' '}
+                    {customerPreferences?.groomingLane
+                      ? `${customerPreferences.groomingLane[0].toUpperCase()}${customerPreferences.groomingLane.slice(1)} lane`
+                      : customerPreferences?.hairContext === 'men'
+                      ? 'Masculine lane'
+                      : customerPreferences?.hairContext === 'women'
+                      ? 'Feminine lane'
+                      : 'Unisex lane'}{' '}
+                    · {customerPreferences?.budgetTier ?? 'mid'} budget · Touch-up every{' '}
                     {customerPreferences?.touchupIntervalDays ?? 21} days
                   </p>
                 </>
@@ -431,6 +499,31 @@ export const PortalView: React.FC<PortalViewProps> = ({
                   </p>
                 </>
               )}
+              {onChangeGroomingLane && (() => {
+                const activeLane: GroomingLane =
+                  groomingLane ??
+                  customerPreferences?.groomingLane ??
+                  (customerPreferences?.hairContext === 'men'
+                    ? 'masculine'
+                    : customerPreferences?.hairContext === 'women'
+                      ? 'feminine'
+                      : 'unisex');
+                return (
+                  <div className="pt-2 space-y-1.5">
+                    <div className="flex items-baseline justify-between gap-2">
+                      <span className="text-[11px] font-medium text-[#71717A]">Grooming lane</span>
+                      <span className="text-[10px] text-[#71717A]">Saved across reloads</span>
+                    </div>
+                    <GroomingLaneToggle
+                      value={activeLane}
+                      onChange={onChangeGroomingLane}
+                      ariaLabel="Grooming lane"
+                      size="compact"
+                      showActiveHint
+                    />
+                  </div>
+                );
+              })()}
             </div>
             <div className="flex flex-wrap items-center gap-2 shrink-0">
               {onOpenOnboarding && (
@@ -492,15 +585,31 @@ export const PortalView: React.FC<PortalViewProps> = ({
                   </p>
                   <p className="text-xs text-[#059669] tabular-nums">
                     {savedScan.analysis.source === 'gemini' && savedScan.analysis.confidence
-                      ? `Photo scan (${formatPercent(savedScan.analysis.confidence)} confidence)`
-                      : 'Manual selection'}
+                      ? `Saved to profile (${formatPercent(savedScan.analysis.confidence)} confidence)`
+                      : 'Saved manual selection'}
+                  </p>
+                </>
+              ) : customerPreferences?.faceShape ? (
+                <>
+                  <h2 className="text-lg font-semibold text-[#09090B]">
+                    {customerPreferences.faceShape} face · Registered
+                  </h2>
+                  <p className="text-sm leading-relaxed text-[#71717A]">
+                    Your saved face shape personalizes local studio recommendations and style
+                    matches.
+                  </p>
+                  <p className="text-xs text-[#059669] tabular-nums">
+                    {customerPreferences.faceShapeSource === 'gemini' &&
+                    typeof customerPreferences.faceConfidence === 'number'
+                      ? `Saved to profile (${formatPercent(Math.round(customerPreferences.faceConfidence * 100))} confidence)`
+                      : 'Saved manual override'}
                   </p>
                 </>
               ) : (
                 <>
                   <h2 className="text-lg font-semibold text-[#09090B]">No saved scan yet</h2>
                   <p className="text-sm leading-relaxed text-[#71717A]">
-                    Run a quick face-shape scan or select your shape manually to save Abuja studio
+                    Run a quick face-shape scan or select your shape manually to save local studio
                     recommendations here.
                   </p>
                 </>
@@ -638,6 +747,66 @@ export const PortalView: React.FC<PortalViewProps> = ({
                 queue your next 14-day line-up, 21-day retwist, or 35-day braid refresh here.
               </p>
             )}
+
+            <div className="pt-2">
+              <GlowUpTimingPill
+                city={
+                  customerPreferences?.city === 'Lagos' || customerPreferences?.city === 'Port Harcourt'
+                    ? customerPreferences.city
+                    : 'Abuja'
+                }
+                gender={customerPreferences?.hairContext === 'men' ? 'men' : 'women'}
+                compact
+              />
+            </div>
+          </div>
+
+          {/* Consumer AI Lookbook Credit Packs */}
+          <div className="lg:col-span-6 rounded-2xl border border-[#E4E4E7] bg-white p-5 sm:p-6 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-[#09090B]">Lookbook Preview Credits</h3>
+                <p className="text-xs text-[#71717A]">
+                  Optional photo try-on packs · Always falls back cleanly if unavailable
+                </p>
+              </div>
+              <span className="rounded-full bg-[#09090B] px-2.5 py-1 text-xs font-semibold text-white tabular-nums whitespace-nowrap">
+                {creditBalance} left
+              </span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              {CREDIT_PACKS.map((pack) => (
+                <div
+                  key={pack.id}
+                  className={`rounded-xl border p-3 flex flex-col justify-between gap-2 ${
+                    pack.badge ? 'border-[#09090B] bg-[#FAFAFA]' : 'border-[#E4E4E7] bg-white'
+                  }`}
+                >
+                  <div>
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="text-xs font-semibold text-[#09090B]">{pack.label}</span>
+                      {pack.badge && (
+                        <span className="text-[10px] font-semibold text-[#059669]">{pack.badge}</span>
+                      )}
+                    </div>
+                    <p className="mt-1 text-base font-bold text-[#09090B] tabular-nums">
+                      {formatNaira(pack.priceNgn)}
+                    </p>
+                    <p className="text-[11px] text-[#71717A] tabular-nums">
+                      {pack.credits} credits · {pack.perPreviewLabel}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={buyingPackId !== null}
+                    onClick={() => void handlePurchasePack(pack.id)}
+                    className="w-full min-h-[38px] rounded-lg border border-[#E4E4E7] bg-white px-2.5 py-1.5 text-[11px] font-semibold text-[#09090B] hover:border-[#09090B] disabled:opacity-50 transition-colors"
+                  >
+                    {buyingPackId === pack.id ? 'Adding...' : 'Top up (Sandbox)'}
+                  </button>
+                </div>
+              ))}
+            </div>
           </div>
 
           {/* Saved Looks */}
@@ -714,24 +883,38 @@ export const PortalView: React.FC<PortalViewProps> = ({
           </div>
         </div>
       ) : (
-        /* STUDIO PARTNER & BRAND ADS WORKSPACE */
-        <div className="space-y-6">
+        /* STUDIO PARTNER & BRAND ADS WORKSPACE (Low-Glare Obsidian Slate / Champagne Gold option) */
+        <div
+          className={`space-y-6 rounded-3xl transition-colors duration-200 ${
+            lowGlareMode
+              ? 'studio-os-dark border border-[#2A303C] bg-[#111317] p-3.5 sm:p-5 text-[#F2EFE9]'
+              : ''
+          }`}
+        >
           <div className="flex flex-wrap items-center justify-between gap-1.5 sm:gap-2">
             {/* Sub-Tab Switcher */}
             <div
               role="tablist"
               aria-label="Studio partner tools"
-              className="inline-flex min-w-0 rounded-xl border border-[#E4E4E7] bg-white p-1"
+              className={`inline-flex min-w-0 rounded-xl border p-1 ${
+                lowGlareMode
+                  ? 'border-[#2A303C] bg-[#191D24]'
+                  : 'border-[#DDD6CA] bg-white'
+              }`}
             >
               <button
                 type="button"
                 role="tab"
                 aria-selected={subTab === 'salon'}
                 onClick={() => setSubTab('salon')}
-                className={`inline-flex min-h-[38px] items-center gap-1 rounded-lg px-2 sm:px-4 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                className={`inline-flex min-h-[38px] items-center gap-1 rounded-lg px-2 sm:px-4 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
                   subTab === 'salon'
-                    ? 'bg-[#09090B] text-white'
-                    : 'text-[#71717A] hover:text-[#09090B]'
+                    ? lowGlareMode
+                      ? 'bg-[#D4A359] text-[#111317]'
+                      : 'bg-[#181512] text-[#F5F2EC]'
+                    : lowGlareMode
+                    ? 'text-[#A7B0C0] hover:text-[#F2EFE9]'
+                    : 'text-[#5C554E] hover:text-[#181512]'
                 }`}
               >
                 <Scissors className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -742,10 +925,14 @@ export const PortalView: React.FC<PortalViewProps> = ({
                 role="tab"
                 aria-selected={subTab === 'ads'}
                 onClick={() => setSubTab('ads')}
-                className={`inline-flex min-h-[38px] items-center gap-1 rounded-lg px-2 sm:px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                className={`inline-flex min-h-[38px] items-center gap-1 rounded-lg px-2 sm:px-3.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
                   subTab === 'ads'
-                    ? 'bg-[#09090B] text-white'
-                    : 'text-[#71717A] hover:text-[#09090B]'
+                    ? lowGlareMode
+                      ? 'bg-[#D4A359] text-[#111317]'
+                      : 'bg-[#181512] text-[#F5F2EC]'
+                    : lowGlareMode
+                    ? 'text-[#A7B0C0] hover:text-[#F2EFE9]'
+                    : 'text-[#5C554E] hover:text-[#181512]'
                 }`}
               >
                 <Megaphone className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -756,10 +943,14 @@ export const PortalView: React.FC<PortalViewProps> = ({
                 role="tab"
                 aria-selected={subTab === 'admin'}
                 onClick={() => setSubTab('admin')}
-                className={`inline-flex min-h-[38px] items-center gap-1 rounded-lg px-2 sm:px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                className={`inline-flex min-h-[38px] items-center gap-1 rounded-lg px-2 sm:px-3.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
                   subTab === 'admin'
-                    ? 'bg-[#09090B] text-white'
-                    : 'text-[#71717A] hover:text-[#09090B]'
+                    ? lowGlareMode
+                      ? 'bg-[#D4A359] text-[#111317]'
+                      : 'bg-[#181512] text-[#F5F2EC]'
+                    : lowGlareMode
+                    ? 'text-[#A7B0C0] hover:text-[#F2EFE9]'
+                    : 'text-[#5C554E] hover:text-[#181512]'
                 }`}
               >
                 <ClipboardCheck className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -768,8 +959,10 @@ export const PortalView: React.FC<PortalViewProps> = ({
                   <span
                     className={`rounded-full px-1.5 py-0.5 text-[10px] font-bold tabular-nums ${
                       subTab === 'admin'
-                        ? 'bg-white text-[#09090B]'
-                        : 'bg-[#D97706] text-white'
+                        ? lowGlareMode
+                          ? 'bg-[#111317] text-[#D4A359]'
+                          : 'bg-white text-[#181512]'
+                        : 'bg-[#D4A359] text-[#111317]'
                     }`}
                   >
                     {opsMeta.pendingReviewCount}
@@ -778,34 +971,68 @@ export const PortalView: React.FC<PortalViewProps> = ({
               </button>
             </div>
 
-            <button
-              type="button"
-              onClick={onToggleOffline}
-              aria-pressed={offlineMode}
-              className={`inline-flex min-h-[38px] items-center gap-1 rounded-xl border px-2.5 sm:px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                offlineMode
-                  ? 'border-[#D97706]/50 bg-[#D97706]/10 text-[#D97706]'
-                  : 'border-[#059669]/40 bg-[#059669]/5 text-[#059669]'
-              }`}
-            >
-              {offlineMode ? (
-                <>
-                  <CloudOff className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                  Offline
-                </>
-              ) : (
-                <>
-                  <RefreshCw className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                  Synced
-                </>
-              )}
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setLowGlareMode((v) => !v)}
+                aria-pressed={lowGlareMode}
+                aria-label={lowGlareMode ? 'Switch to light editorial mode' : 'Switch to low-glare obsidian mode'}
+                className={`inline-flex min-h-[38px] items-center gap-1 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap ${
+                  lowGlareMode
+                    ? 'border-[#2A303C] bg-[#191D24] text-[#D4A359] hover:border-[#D4A359]/60'
+                    : 'border-[#DDD6CA] bg-white text-[#5C554E] hover:text-[#181512]'
+                }`}
+              >
+                {lowGlareMode ? (
+                  <>
+                    <Moon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span className="hidden sm:inline">Low-glare</span>
+                  </>
+                ) : (
+                  <>
+                    <Sun className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span className="hidden sm:inline">Day</span>
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={onToggleOffline}
+                aria-pressed={offlineMode}
+                className={`inline-flex min-h-[38px] items-center gap-1 rounded-xl border px-2.5 sm:px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  offlineMode
+                    ? 'border-[#D4A359]/60 bg-[#D4A359]/12 text-[#D4A359]'
+                    : lowGlareMode
+                    ? 'border-[#3FA37A]/50 bg-[#1F6F50]/20 text-[#86D9B4]'
+                    : 'border-[#1F6F50]/40 bg-[#1F6F50]/8 text-[#1F6F50]'
+                }`}
+              >
+                {offlineMode ? (
+                  <>
+                    <CloudOff className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    Offline
+                  </>
+                ) : (
+                  <>
+                    <RefreshCw className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    Synced
+                  </>
+                )}
+              </button>
+            </div>
           </div>
 
           {subTab === 'salon' ? (
             <div className="space-y-6">
               {/* Studio Onboarding & Services Catalog Card */}
-              <div className="rounded-2xl border border-[#E4E4E7] bg-white p-5 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+              <div
+                className={`rounded-2xl border p-5 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between ${
+                  lowGlareMode
+                    ? 'border-[#2A303C] bg-[#191D24] text-[#F2EFE9]'
+                    : 'border-[#DDD6CA] bg-white text-[#181512]'
+                }`}
+              >
                 <div className="space-y-1.5 min-w-0">
                   <h2 className="text-sm font-semibold text-[#09090B] truncate">
                     {partnerDraft?.studioName || 'Studio Onboarding & Services Catalog'}
@@ -1115,6 +1342,85 @@ export const PortalView: React.FC<PortalViewProps> = ({
                             </span>
                           </div>
                         </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Salon OS Membership Tiers (Starter / Growth / Pro) */}
+              <div className="rounded-2xl border border-[#E4E4E7] bg-white p-5 sm:p-6 space-y-4">
+                <div className="flex flex-col gap-1 sm:flex-row sm:items-end sm:justify-between">
+                  <div>
+                    <h3 className="text-sm font-semibold text-[#09090B]">
+                      Salon OS Membership Tiers
+                    </h3>
+                    <p className="text-xs text-[#71717A]">
+                      Whole-salon pricing covering AI menu imports, CRM win-backs, and chair analytics.
+                    </p>
+                  </div>
+                  <span className="text-[11px] font-medium text-[#059669]">
+                    0% fee on direct salon links
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                  {SALON_SAAS_TIERS.map((tier) => {
+                    const isSelected = selectedTierId === tier.id;
+                    return (
+                      <div
+                        key={tier.id}
+                        className={`rounded-2xl border p-4 flex flex-col justify-between gap-3 transition-colors ${
+                          isSelected
+                            ? 'border-[#09090B] bg-[#FAFAFA]'
+                            : 'border-[#E4E4E7] bg-white'
+                        }`}
+                      >
+                        <div className="space-y-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <h4 className="text-sm font-bold text-[#09090B]">{tier.name}</h4>
+                            {tier.recommended && (
+                              <span className="rounded-full bg-[#059669]/10 px-2 py-0.5 text-[10px] font-semibold text-[#059669]">
+                                Popular
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-lg font-bold text-[#09090B] tabular-nums">
+                            {tier.monthlyPriceNgn === 0
+                              ? 'Free'
+                              : `${formatNaira(tier.monthlyPriceNgn)}/mo`}
+                          </p>
+                          <p className="text-xs text-[#52525B] leading-relaxed">{tier.tagline}</p>
+                          <ul className="space-y-1.5 pt-1 text-[11px] text-[#52525B]">
+                            {tier.highlights.map((item) => (
+                              <li key={item} className="flex items-start gap-1.5">
+                                <Check
+                                  className="h-3.5 w-3.5 shrink-0 text-[#059669] mt-0.5"
+                                  aria-hidden="true"
+                                />
+                                <span>{item}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedTierId(tier.id);
+                            onNotify?.(
+                              `${tier.name} plan selected for studio preview (no charge).`,
+                              'emerald'
+                            );
+                          }}
+                          className={`w-full min-h-[40px] rounded-xl px-3 py-2 text-xs font-semibold transition-colors ${
+                            isSelected
+                              ? 'bg-[#09090B] text-white'
+                              : 'border border-[#E4E4E7] bg-white text-[#09090B] hover:border-[#09090B]'
+                          }`}
+                        >
+                          {isSelected ? 'Selected (Preview)' : `Preview ${tier.name}`}
+                        </button>
                       </div>
                     );
                   })}

@@ -217,12 +217,12 @@ export const ReverseStyleMatchView: React.FC<ReverseStyleMatchViewProps> = ({
 
       <div className="grid grid-cols-1 gap-5 lg:grid-cols-12 lg:items-start">
         {/* Input Panel */}
-        <div className="lg:col-span-5 rounded-2xl border border-[#E4E4E7] bg-white p-5 space-y-4">
+        <div className="lg:col-span-5 rounded-2xl border border-[#DDD6CA] bg-white p-5 space-y-4">
           <div className="space-y-1">
-            <h2 className="text-sm font-semibold text-[#09090B]">
+            <h2 className="text-sm font-semibold text-[#181512]">
               Upload screenshot or describe look
             </h2>
-            <p className="text-xs text-[#71717A] leading-relaxed">
+            <p className="text-xs text-[#5C554E] leading-relaxed">
               No selfie needed. We estimate hair packs, all-in {activeCity} ₦ pricing, and rank
               nearby studios within 25 km.
             </p>
@@ -239,7 +239,7 @@ export const ReverseStyleMatchView: React.FC<ReverseStyleMatchViewProps> = ({
           />
 
           {previewDataUrl ? (
-            <div className="relative overflow-hidden rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] aspect-[4/3]">
+            <div className="relative overflow-hidden rounded-xl border border-[#DDD6CA] bg-[#F5F2EC] aspect-[4/3]">
               <img
                 src={previewDataUrl}
                 alt="Uploaded hairstyle reference"
@@ -249,7 +249,7 @@ export const ReverseStyleMatchView: React.FC<ReverseStyleMatchViewProps> = ({
                 type="button"
                 onClick={clearImage}
                 aria-label="Remove screenshot"
-                className="absolute top-2.5 right-2.5 inline-flex h-8 w-8 items-center justify-center rounded-lg bg-[#09090B]/85 text-white hover:bg-[#09090B]"
+                className="absolute top-2.5 right-2.5 inline-flex h-8 w-8 items-center justify-center rounded-lg bg-[#181512]/85 text-white hover:bg-[#181512]"
               >
                 <X className="h-4 w-4" aria-hidden="true" />
               </button>
@@ -258,13 +258,13 @@ export const ReverseStyleMatchView: React.FC<ReverseStyleMatchViewProps> = ({
             <button
               type="button"
               onClick={() => fileInputRef.current?.click()}
-              className="w-full min-h-[120px] flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-[#D4D4D8] bg-[#FAFAFA] px-4 py-5 text-center hover:border-[#09090B] transition-colors"
+              className="w-full min-h-[120px] flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-[#DDD6CA] bg-[#F5F2EC] px-4 py-5 text-center hover:border-[#181512] transition-colors"
             >
-              <Upload className="h-5 w-5 text-[#52525B]" aria-hidden="true" />
-              <span className="text-xs font-semibold text-[#09090B]">
+              <Upload className="h-5 w-5 text-[#5C554E]" aria-hidden="true" />
+              <span className="text-xs font-semibold text-[#181512]">
                 Tap to upload IG / TikTok screenshot
               </span>
-              <span className="text-[11px] text-[#71717A]">
+              <span className="text-[11px] text-[#5C554E]">
                 JPG, PNG, or WebP · EXIF stripped on-device
               </span>
             </button>
@@ -274,7 +274,7 @@ export const ReverseStyleMatchView: React.FC<ReverseStyleMatchViewProps> = ({
           <div className="space-y-1.5">
             <label
               htmlFor="reverse-style-notes"
-              className="block text-xs font-medium text-[#09090B]"
+              className="block text-xs font-medium text-[#181512]"
             >
               Or describe the style
             </label>
@@ -292,7 +292,7 @@ export const ReverseStyleMatchView: React.FC<ReverseStyleMatchViewProps> = ({
                   ? 'e.g. Medium waist-length boho knotless with colour 30 highlights'
                   : 'e.g. Low taper fade with neat sponge curls and sharp lineup'
               }
-              className="w-full rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] px-3 py-2 text-xs text-[#09090B] focus:border-[#09090B] focus:bg-white focus:outline-none resize-none"
+              className="w-full rounded-xl border border-[#DDD6CA] bg-[#F5F2EC] px-3 py-2 text-xs text-[#181512] focus:border-[#181512] focus:bg-white focus:outline-none resize-none"
             />
             <div className="flex flex-wrap gap-1.5">
               {QUICK_PROMPTS[gender].map((preset) => (
@@ -303,7 +303,7 @@ export const ReverseStyleMatchView: React.FC<ReverseStyleMatchViewProps> = ({
                     setStyleNotes(preset);
                     setError(null);
                   }}
-                  className="rounded-lg border border-[#E4E4E7] bg-[#FAFAFA] px-2 py-1 text-[11px] font-medium text-[#52525B] hover:border-[#09090B] hover:text-[#09090B]"
+                  className="rounded-lg border border-[#DDD6CA] bg-[#F5F2EC] px-2 py-1 text-[11px] font-medium text-[#5C554E] hover:border-[#181512] hover:text-[#181512]"
                 >
                   {preset}
                 </button>
@@ -315,9 +315,9 @@ export const ReverseStyleMatchView: React.FC<ReverseStyleMatchViewProps> = ({
           <div className="space-y-1.5">
             <label
               htmlFor="reverse-style-url"
-              className="flex items-center gap-1.5 text-xs font-medium text-[#09090B]"
+              className="flex items-center gap-1.5 text-xs font-medium text-[#181512]"
             >
-              <Link2 className="h-3.5 w-3.5 text-[#71717A]" aria-hidden="true" />
+              <Link2 className="h-3.5 w-3.5 text-[#5C554E]" aria-hidden="true" />
               <span>Optional link (https://)</span>
             </label>
             <input
@@ -330,14 +330,14 @@ export const ReverseStyleMatchView: React.FC<ReverseStyleMatchViewProps> = ({
                 if (error) setError(null);
               }}
               placeholder="https://www.instagram.com/reel/..."
-              className="w-full min-h-[40px] rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] px-3 py-1.5 text-xs text-[#09090B] focus:border-[#09090B] focus:bg-white focus:outline-none"
+              className="w-full min-h-[40px] rounded-xl border border-[#DDD6CA] bg-[#F5F2EC] px-3 py-1.5 text-xs text-[#181512] focus:border-[#181512] focus:bg-white focus:outline-none"
             />
           </div>
 
           {error && (
             <div
               role="alert"
-              className="flex items-start gap-2 rounded-xl border border-[#DC2626]/25 bg-[#DC2626]/5 px-3 py-2.5 text-xs text-[#DC2626]"
+              className="flex items-start gap-2 rounded-xl border border-[#A63A2B]/25 bg-[#A63A2B]/5 px-3 py-2.5 text-xs text-[#A63A2B]"
             >
               <AlertCircle className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
               <span>{error}</span>
@@ -348,36 +348,36 @@ export const ReverseStyleMatchView: React.FC<ReverseStyleMatchViewProps> = ({
             type="button"
             disabled={isLoading}
             onClick={() => void runMatch()}
-            className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl bg-[#09090B] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#27272A] disabled:opacity-50 transition-colors"
+            className="w-full min-h-[44px] inline-flex items-center justify-center gap-2 rounded-xl bg-[#181512] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#27272A] disabled:opacity-50 transition-colors"
           >
             <Sparkles className="h-4 w-4 shrink-0" aria-hidden="true" />
             <span>{isLoading ? `Estimating for ${activeCity}...` : 'Get All-In Price & Match'}</span>
           </button>
 
-          <div className="flex items-center justify-center gap-1.5 text-[11px] text-[#71717A]">
-            <ShieldCheck className="h-3.5 w-3.5 text-[#059669] shrink-0" aria-hidden="true" />
+          <div className="flex items-center justify-center gap-1.5 text-[11px] text-[#5C554E]">
+            <ShieldCheck className="h-3.5 w-3.5 text-[#1F6F50] shrink-0" aria-hidden="true" />
             <span>Private estimate · Images are never saved</span>
           </div>
         </div>
 
         {/* Results Panel */}
-        <div className="lg:col-span-7 rounded-2xl border border-[#E4E4E7] bg-white p-5 sm:p-6">
+        <div className="lg:col-span-7 rounded-2xl border border-[#DDD6CA] bg-white p-5 sm:p-6">
           {isLoading ? (
             <div role="status" aria-live="polite" className="space-y-4 animate-pulse">
-              <div className="h-5 w-48 rounded bg-[#E4E4E7]" />
-              <div className="h-20 w-full rounded-xl bg-[#F4F4F5]" />
-              <div className="h-16 w-full rounded-xl bg-[#F4F4F5]" />
-              <div className="h-24 w-full rounded-xl bg-[#F4F4F5]" />
-              <p className="text-xs text-[#71717A] text-center">
+              <div className="h-5 w-48 rounded bg-[#DDD6CA]" />
+              <div className="h-20 w-full rounded-xl bg-[#EAE5DC]" />
+              <div className="h-16 w-full rounded-xl bg-[#EAE5DC]" />
+              <div className="h-24 w-full rounded-xl bg-[#EAE5DC]" />
+              <p className="text-xs text-[#5C554E] text-center">
                 Checking hair packs, all-in {activeCity} pricing, and nearby studios...
               </p>
             </div>
           ) : !result ? (
             <div className="py-10 text-center space-y-2.5">
-              <p className="text-sm font-semibold text-[#09090B]">
+              <p className="text-sm font-semibold text-[#181512]">
                 Your exact style breakdown will appear here
               </p>
-              <p className="text-xs text-[#71717A] max-w-sm mx-auto leading-relaxed">
+              <p className="text-xs text-[#5C554E] max-w-sm mx-auto leading-relaxed">
                 Get the realistic pack count, install time, all-in {activeCity} ₦ price range,
                 stylist wording, and verified studios within 25 km ready to book.
               </p>
@@ -385,19 +385,19 @@ export const ReverseStyleMatchView: React.FC<ReverseStyleMatchViewProps> = ({
           ) : (
             <div className="space-y-5">
               {/* Matched Style Header */}
-              <div className="border-b border-[#F4F4F5] pb-4 space-y-1.5">
-                <div className="flex flex-wrap items-center gap-2 text-[11px] font-medium text-[#059669]">
+              <div className="border-b border-[#EAE5DC] pb-4 space-y-1.5">
+                <div className="flex flex-wrap items-center gap-2 text-[11px] font-medium text-[#1F6F50]">
                   <Check className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>Matched for {result.city}</span>
-                  <span aria-hidden="true" className="text-[#D4D4D8]">·</span>
-                  <span className="text-[#52525B] tabular-nums">
+                  <span aria-hidden="true" className="text-[#DDD6CA]">·</span>
+                  <span className="text-[#5C554E] tabular-nums">
                     {formatDurationMinutes(result.analysis.installDurationMin)}
                   </span>
                 </div>
-                <h3 className="text-xl font-bold text-[#09090B] leading-snug">
+                <h3 className="text-xl font-bold text-[#181512] leading-snug">
                   {result.analysis.styleName}
                 </h3>
-                <p className="text-xs text-[#71717A]">
+                <p className="text-xs text-[#5C554E]">
                   {result.analysis.packsNeeded > 0
                     ? `${result.analysis.packsNeeded} packs needed · ${result.analysis.extensionSuggestion}`
                     : result.analysis.extensionSuggestion || 'No extra braid packs required'}
@@ -405,38 +405,38 @@ export const ReverseStyleMatchView: React.FC<ReverseStyleMatchViewProps> = ({
               </div>
 
               {/* All-In Estimate Breakdown */}
-              <div className="rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] p-4 space-y-2.5">
+              <div className="rounded-xl border border-[#DDD6CA] bg-[#F5F2EC] p-4 space-y-2.5">
                 <div className="flex items-baseline justify-between gap-2">
-                  <span className="text-xs font-semibold text-[#09090B]">
+                  <span className="text-xs font-semibold text-[#181512]">
                     Est. All-In ({result.city})
                   </span>
-                  <span className="text-lg font-bold text-[#09090B] tabular-nums">
+                  <span className="text-lg font-bold text-[#181512] tabular-nums">
                     {formatNaira(result.estimatedBreakdown.totalAllInNgn)}
                   </span>
                 </div>
-                <dl className="grid grid-cols-3 gap-2 pt-2 border-t border-[#E4E4E7] text-[11px] tabular-nums">
+                <dl className="grid grid-cols-3 gap-2 pt-2 border-t border-[#DDD6CA] text-[11px] tabular-nums">
                   <div>
-                    <dt className="text-[#71717A]">Base install</dt>
-                    <dd className="font-semibold text-[#09090B] mt-0.5">
+                    <dt className="text-[#5C554E]">Base install</dt>
+                    <dd className="font-semibold text-[#181512] mt-0.5">
                       {formatNaira(result.estimatedBreakdown.baseInstallNgn)}
                     </dd>
                   </div>
                   <div>
-                    <dt className="text-[#71717A]">Extensions</dt>
-                    <dd className="font-semibold text-[#09090B] mt-0.5">
+                    <dt className="text-[#5C554E]">Extensions</dt>
+                    <dd className="font-semibold text-[#181512] mt-0.5">
                       {formatNaira(result.estimatedBreakdown.extensionsNgn)}
                     </dd>
                   </div>
                   <div>
-                    <dt className="text-[#71717A]">Wash / prep</dt>
-                    <dd className="font-semibold text-[#09090B] mt-0.5">
+                    <dt className="text-[#5C554E]">Wash / prep</dt>
+                    <dd className="font-semibold text-[#181512] mt-0.5">
                       {formatNaira(result.estimatedBreakdown.washPrepNgn)}
                     </dd>
                   </div>
                 </dl>
-                <div className="flex items-center justify-between gap-2 pt-2 border-t border-[#E4E4E7] text-[11px]">
-                  <span className="text-[#52525B]">Typical 30% deposit to lock chair</span>
-                  <span className="font-semibold text-[#059669] tabular-nums">
+                <div className="flex items-center justify-between gap-2 pt-2 border-t border-[#DDD6CA] text-[11px]">
+                  <span className="text-[#5C554E]">Typical 30% deposit to lock chair</span>
+                  <span className="font-semibold text-[#1F6F50] tabular-nums">
                     {formatNaira(result.estimatedBreakdown.deposit30PctNgn)}
                   </span>
                 </div>
@@ -444,27 +444,27 @@ export const ReverseStyleMatchView: React.FC<ReverseStyleMatchViewProps> = ({
 
               {/* Honest Stylist & Hairline Notes */}
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div className="rounded-xl border border-[#F4F4F5] bg-[#FAFAFA] p-3.5 space-y-1">
-                  <p className="text-[11px] font-semibold text-[#09090B]">
+                <div className="rounded-xl border border-[#EAE5DC] bg-[#F5F2EC] p-3.5 space-y-1">
+                  <p className="text-[11px] font-semibold text-[#181512]">
                     Hairline &amp; edge care
                   </p>
-                  <p className="text-xs text-[#52525B] leading-relaxed">
+                  <p className="text-xs text-[#5C554E] leading-relaxed">
                     {result.analysis.hairlineNote}
                   </p>
                 </div>
-                <div className="rounded-xl border border-[#F4F4F5] bg-[#FAFAFA] p-3.5 space-y-1.5">
+                <div className="rounded-xl border border-[#EAE5DC] bg-[#F5F2EC] p-3.5 space-y-1.5">
                   <div className="flex items-center justify-between gap-2">
-                    <p className="text-[11px] font-semibold text-[#09090B]">
+                    <p className="text-[11px] font-semibold text-[#181512]">
                       Ask your stylist
                     </p>
                     <button
                       type="button"
                       onClick={() => void handleCopyPrompt(result.analysis.askYourStylist)}
-                      className="inline-flex items-center gap-1 text-[11px] font-medium text-[#52525B] hover:text-[#09090B]"
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-[#5C554E] hover:text-[#181512]"
                     >
                       {copiedPrompt ? (
                         <>
-                          <Check className="h-3 w-3 text-[#059669]" aria-hidden="true" />
+                          <Check className="h-3 w-3 text-[#1F6F50]" aria-hidden="true" />
                           Copied
                         </>
                       ) : (
@@ -475,7 +475,7 @@ export const ReverseStyleMatchView: React.FC<ReverseStyleMatchViewProps> = ({
                       )}
                     </button>
                   </div>
-                  <p className="text-xs text-[#52525B] leading-relaxed">
+                  <p className="text-xs text-[#5C554E] leading-relaxed">
                     {result.analysis.askYourStylist}
                   </p>
                 </div>
@@ -487,7 +487,7 @@ export const ReverseStyleMatchView: React.FC<ReverseStyleMatchViewProps> = ({
                 onClick={() =>
                   onShopStyleNeeds(result.analysis.shopCategory, result.analysis.styleTag)
                 }
-                className="w-full min-h-[40px] inline-flex items-center justify-center gap-1.5 rounded-xl border border-[#E4E4E7] bg-white px-3.5 py-2 text-xs font-medium text-[#09090B] hover:border-[#09090B] transition-colors"
+                className="w-full min-h-[40px] inline-flex items-center justify-center gap-1.5 rounded-xl border border-[#DDD6CA] bg-white px-3.5 py-2 text-xs font-medium text-[#181512] hover:border-[#181512] transition-colors"
               >
                 <ShoppingBag className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                 <span>Shop {result.analysis.shopCategory} supply kit</span>
@@ -496,16 +496,16 @@ export const ReverseStyleMatchView: React.FC<ReverseStyleMatchViewProps> = ({
               {/* Same-City Matched Studios */}
               <div className="space-y-2.5 pt-1">
                 <div className="flex items-center justify-between gap-2">
-                  <h4 className="text-sm font-semibold text-[#09090B]">
+                  <h4 className="text-sm font-semibold text-[#181512]">
                     Verified studios in {result.city}
                   </h4>
-                  <span className="text-[11px] text-[#71717A] tabular-nums">
+                  <span className="text-[11px] text-[#5C554E] tabular-nums">
                     Within 25 km
                   </span>
                 </div>
 
                 {result.matchedStudios.length === 0 ? (
-                  <p className="rounded-xl border border-[#F4F4F5] bg-[#FAFAFA] px-3.5 py-3 text-xs text-[#71717A]">
+                  <p className="rounded-xl border border-[#EAE5DC] bg-[#F5F2EC] px-3.5 py-3 text-xs text-[#5C554E]">
                     No verified studios within 25 km of {result.city} offer this style yet.
                   </p>
                 ) : (
@@ -526,24 +526,24 @@ export const ReverseStyleMatchView: React.FC<ReverseStyleMatchViewProps> = ({
                       return (
                         <div
                           key={`${studio.shopId}-${studio.matchedServiceId}`}
-                          className="rounded-xl border border-[#E4E4E7] bg-white p-3.5 space-y-2.5"
+                          className="rounded-xl border border-[#DDD6CA] bg-white p-3.5 space-y-2.5"
                         >
                           <div className="flex items-start justify-between gap-3">
                             <div className="min-w-0">
-                              <p className="text-sm font-semibold text-[#09090B] truncate">
+                              <p className="text-sm font-semibold text-[#181512] truncate">
                                 {studio.shopName}
                               </p>
-                              <p className="text-[11px] text-[#71717A] tabular-nums">
+                              <p className="text-[11px] text-[#5C554E] tabular-nums">
                                 {studio.district} · {studio.distanceKm.toFixed(1)} km (
                                 {studio.travelMin} min)
                               </p>
                               <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] tabular-nums">
-                                <span className="inline-flex items-center gap-1 font-medium text-[#09090B]">
-                                  <Star className="h-3 w-3 fill-[#09090B] text-[#09090B]" aria-hidden="true" />
+                                <span className="inline-flex items-center gap-1 font-medium text-[#181512]">
+                                  <Star className="h-3 w-3 fill-[#181512] text-[#181512]" aria-hidden="true" />
                                   {studio.rating.toFixed(1)}
                                 </span>
-                                <span aria-hidden="true" className="text-[#D4D4D8]">·</span>
-                                <span className="inline-flex items-center gap-1 text-[#059669] font-medium">
+                                <span aria-hidden="true" className="text-[#DDD6CA]">·</span>
+                                <span className="inline-flex items-center gap-1 text-[#1F6F50] font-medium">
                                   <Clock className="h-3 w-3" aria-hidden="true" />
                                   {formatDurationLabel(studio.waitLabel)}
                                 </span>
@@ -551,10 +551,10 @@ export const ReverseStyleMatchView: React.FC<ReverseStyleMatchViewProps> = ({
                             </div>
 
                             <div className="text-right shrink-0 tabular-nums">
-                              <p className="text-sm font-bold text-[#09090B]">
+                              <p className="text-sm font-bold text-[#181512]">
                                 {formatNaira(studio.allInPriceNgn)}
                               </p>
-                              <p className="text-[11px] text-[#71717A]">
+                              <p className="text-[11px] text-[#5C554E]">
                                 Base {formatNaira(studio.basePriceNgn)}
                               </p>
                             </div>
@@ -570,7 +570,7 @@ export const ReverseStyleMatchView: React.FC<ReverseStyleMatchViewProps> = ({
                                   studio.matchedServiceName
                                 )
                               }
-                              className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-xl bg-[#09090B] px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-[#27272A] tabular-nums whitespace-nowrap"
+                              className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-xl bg-[#181512] px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-[#27272A] tabular-nums whitespace-nowrap"
                             >
                               <MapPin className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                               <span>Book · {formatNaira(studio.depositNgn)}</span>
@@ -579,9 +579,9 @@ export const ReverseStyleMatchView: React.FC<ReverseStyleMatchViewProps> = ({
                               href={quoteUrl}
                               target="_blank"
                               rel="noopener noreferrer"
-                              className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-xl border border-[#E4E4E7] bg-white px-3 py-1.5 text-[11px] font-medium text-[#09090B] hover:border-[#09090B] whitespace-nowrap"
+                              className="inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-xl border border-[#DDD6CA] bg-white px-3 py-1.5 text-[11px] font-medium text-[#181512] hover:border-[#181512] whitespace-nowrap"
                             >
-                              <MessageCircle className="h-3.5 w-3.5 shrink-0 text-[#059669]" aria-hidden="true" />
+                              <MessageCircle className="h-3.5 w-3.5 shrink-0 text-[#1F6F50]" aria-hidden="true" />
                               <span>WhatsApp Quote</span>
                             </a>
                           </div>
